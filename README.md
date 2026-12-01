@@ -15,7 +15,7 @@ Quark is a lightweight and extensible code editor.
 
 ### Linux
 
-### Provided packages
+#### Provided packages
 
   To install Quark on Linux you can use the provided `.deb`, `.rpm` and AppImage packages. Alternatively, you can manually build and install Quark as shown below.
 
