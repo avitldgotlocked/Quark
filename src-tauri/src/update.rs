@@ -179,7 +179,7 @@ fn install_windows(app: &AppHandle, setup: &Path) -> Result<(), String> {
            goto loop\r\n\
          )\r\n\
          ping -n 3 127.0.0.1 >nul\r\n\
-         \"{setup}\" /S\r\n\
+         \"{setup}\" /S /UPDATE\r\n\
          start \"\" \"{app}\"\r\n\
          del \"%~f0\"\r\n",
         pid = std::process::id(),
