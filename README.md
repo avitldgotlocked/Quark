@@ -61,3 +61,5 @@ To install Quark on Windows you can use the installer provided.
 ## Extensions
 
 [EXTENSIONS.md](EXTENSIONS.md) explains how to create and install an extension for Quark.
+
+Test 123
