@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Quark
+Comment=Code editor
+Exec=@PREFIX@/bin/quark
+Icon=quark
+Terminal=false
+Categories=Development;TextEditor;
+StartupWMClass=com.quark.app

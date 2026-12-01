@@ -1,0 +1,2769 @@
+<script lang="ts">
+  import type { EditorView } from "@codemirror/view";
+  import type { Extension } from "@codemirror/state";
+  import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { open } from "@tauri-apps/plugin-dialog";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import File from "@lucide/svelte/icons/file";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import FilePlus from "@lucide/svelte/icons/file-plus";
+  import Files from "@lucide/svelte/icons/files";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import GitBranch from "@lucide/svelte/icons/git-branch";
+  import Image from "@lucide/svelte/icons/image";
+  import ListTree from "@lucide/svelte/icons/list-tree";
+  import Lock from "@lucide/svelte/icons/lock";
+  import Pilcrow from "@lucide/svelte/icons/pilcrow";
+  import Radio from "@lucide/svelte/icons/radio";
+  import TextCursor from "@lucide/svelte/icons/text-cursor";
+  import Type from "@lucide/svelte/icons/type";
+  import X from "@lucide/svelte/icons/x";
+  import {
+    clearWorkspace,
+    allowFile,
+    createDir,
+    createFile,
+    deletePath,
+    duplicatePath,
+    errorMessage,
+    fileStamp,
+    formatRust,
+    gitAdd,
+    gitBlame,
+    gitBranches,
+    gitCheckout,
+    gitCommit,
+    gitDiscard,
+    gitHeadFile,
+    gitLog,
+    gitPull,
+    gitPush,
+    gitStatus,
+    gitUnstage,
+    historyList,
+    historyRead,
+    historyRecord,
+    importDropped,
+    installExtension,
+    listDir,
+    listExtensions,
+    listWorkspaceFiles,
+    liveStart,
+    liveStatus,
+    liveStop,
+    lspChange,
+    lspClose,
+    lspOpen,
+    lspRequest,
+    lspSave,
+    openExtensionDir,
+    parseEditorConfig,
+    readExtensionFile,
+    readFile,
+    readFileBase64,
+    removeInstalledExtension,
+    renamePath,
+    replaceApply,
+    replacePreview,
+    searchWorkspace,
+    setWorkspace,
+    updateCheck,
+    updateInstall,
+    workspaceHasHtml,
+    writeFile,
+    type DirEntry,
+    type EditorConfig,
+    type GitChange,
+    type GitLogEntry,
+    type GitStatus,
+    type TextMatchOptions,
+    type UpdateOffer,
+    type UpdateProgress,
+    type HistoryEntry,
+    type LspDiagnostic,
+    type SearchMatch,
+  } from "$lib/api";
+  import CommandPalette from "$lib/components/CommandPalette.svelte";
+  import DiffView from "$lib/components/DiffView.svelte";
+  import KeybindingsDialog from "$lib/components/KeybindingsDialog.svelte";
+  import Outline from "$lib/components/Outline.svelte";
+  import SourceControl from "$lib/components/SourceControl.svelte";
+  import EditorPane from "$lib/components/EditorPane.svelte";
+  import ExtensionsDialog from "$lib/components/ExtensionsDialog.svelte";
+  import FileTree from "$lib/components/FileTree.svelte";
+  import FindDialog from "$lib/components/FindDialog.svelte";
+  import HistoryDialog from "$lib/components/HistoryDialog.svelte";
+  import MenuBar from "$lib/components/MenuBar.svelte";
+  import NameDialog from "$lib/components/NameDialog.svelte";
+  import ProblemsDialog from "$lib/components/ProblemsDialog.svelte";
+  import PromptDialog from "$lib/components/PromptDialog.svelte";
+  import ReloadDialog from "$lib/components/ReloadDialog.svelte";
+  import SettingsDialog from "$lib/components/SettingsDialog.svelte";
+  import TabBar from "$lib/components/TabBar.svelte";
+  import TerminalPanel from "$lib/components/TerminalPanel.svelte";
+  import UpdateBubble from "$lib/components/UpdateBubble.svelte";
+  import UpdateDialog from "$lib/components/UpdateDialog.svelte";
+  import { performEditorAction, type EditorAction } from "$lib/editor/commands";
+  import { builtinExtension } from "$lib/editor/builtin";
+  import {
+    commandById,
+    formatterFor,
+    languageForPath,
+    listCommands,
+    listThemes,
+    registerExtension,
+    unregisterExtension,
+  } from "$lib/editor/registry";
+  import { bindingKeymap } from "$lib/editor/bindings";
+  import {
+    activateInstalledExtensions,
+    applyOpenFileHooks,
+    loadDisabledExtensions,
+    setExtensionEnabled,
+    type LoadedExtension,
+  } from "$lib/extensions";
+  import { commandForChord, editorCommands, eventChord, resolveBindings } from "$lib/keybindings";
+  import { applyTextEdits, workspaceChanges } from "$lib/lsp/edits";
+  import { breadcrumbAt, codeLocations, flattenSymbols, indentTrail, lineEnding, outlineFromSource, retargetPath, type SymbolItem } from "$lib/lsp/symbols";
+  import { pathToUri, uriToPath } from "$lib/lsp/uri";
+  import { indentOverride } from "$lib/indent";
+  import { base64ToBlob, imageMediaType } from "$lib/images";
+  import { ensureLspEvents, onLspDiagnostics } from "$lib/lspEvents";
+  import { isTreeDrag, treeDragPath } from "$lib/drag";
+  import { renderMarkdown } from "$lib/markdown";
+  import { directoryName, fileName, isInside, joinPath, pathsEqual } from "$lib/paths";
+  import { packageScripts, scriptCommand } from "$lib/scripts";
+  import {
+    loadSession,
+    remember,
+    RECENT_FILE_LIMIT,
+    RECENT_FOLDER_LIMIT,
+    saveSession,
+  } from "$lib/session";
+  import {
+    clampSidebarWidth,
+    clampTerminalHeight,
+    hostPlatform,
+    loadSettings,
+    saveSettings,
+    type Settings,
+  } from "$lib/settings";
+  import { applyTheme, builtinThemes, oneDarkTheme, resolveTheme, type ThemeColors } from "$lib/theme";
+
+  type Tab = {
+    path: string;
+    name: string;
+    content: string;
+    savedContent: string;
+    languageId: string;
+    languageName: string;
+    cursor: number;
+    scrollTop: number;
+    revision: number;
+    imageUrl: string | null;
+    readOnly: boolean;
+  };
+
+  type SaveChoice = "save" | "discard" | "cancel";
+  type PaletteItem = { id: string; title: string; recent?: boolean; run: () => void | Promise<void> };
+  type DiffSides = { name: string; before: string; after: string };
+
+  const READ_ONLY_BYTES = 1_000_000;
+  const recentCommandIds: string[] = [];
+
+  let settings = $state(loadSettings());
+  let rootPath = $state<string | null>(null);
+  let treeCollapsed = $state(false);
+  let rootEntries = $state<DirEntry[]>([]);
+  let tabs = $state<Tab[]>([]);
+  let activePath = $state<string | null>(null);
+  let selectedPath = $state<string | null>(null);
+  let selectedIsDir = $state(false);
+  let selectedPaths = $state<{ path: string; isDir: boolean }[]>([]);
+  let treeRevision = $state(0);
+  let cursor = $state<"start" | "preserve" | "restore" | "line">("start");
+  let cursorLine = $state(1);
+  let status = $state("");
+  let statusIsError = $state(false);
+  let statusToken = 0;
+  let livePort = $state<number | null>(null);
+  let hasHtml = $state(false);
+  let markdownPreview = $state(false);
+  let packageScriptNames = $state<string[]>([]);
+  let draggingPath = $state<string | null>(null);
+  let treeMenuEl = $state<HTMLDivElement | null>(null);
+  let settingsOpen = $state(false);
+  let extensionsOpen = $state(false);
+  let findOpen = $state(false);
+  let paletteOpen = $state(false);
+  let pickerTitle = $state("Command Palette");
+  let pickerPlaceholder = $state("Type a command");
+  let pickerQuery = $state<((query: string) => void) | null>(null);
+  let historyOpen = $state(false);
+  let nameRequest = $state<null | { kind: "file" | "dir" | "rename" | "duplicate" | "symbol"; path?: string }>(null);
+  let creatingEntry = $derived(
+    nameRequest && (nameRequest.kind === "file" || nameRequest.kind === "dir") && (nameRequest.path ?? rootPath)
+      ? { parent: (nameRequest.path ?? rootPath) as string, kind: nameRequest.kind }
+      : null,
+  );
+  let nameError = $state("");
+  let recentFiles = $state<string[]>([]);
+  let recentFolders = $state<string[]>([]);
+  let installed = $state<LoadedExtension[]>([]);
+  let selectedExtension = $state<string | null>(null);
+  let extensionMessage = $state("");
+  let historyEntries = $state<HistoryEntry[]>([]);
+  let paletteItems = $state<PaletteItem[]>([]);
+  let themeRevision = $state(0);
+  let activeTheme = $state<ThemeColors>(oneDarkTheme);
+  let acceptSessionWrites = $state(false);
+  let gitFiles = $state<Record<string, GitStatus>>({});
+  let gitChanges = $state<GitChange[]>([]);
+  let sidebarMode = $state<"files" | "changes" | "outline">("files");
+  let dropTarget = $state<string | null>(null);
+  let secondaryPath = $state<string | null>(null);
+  let focusedPane = $state<"primary" | "secondary">("primary");
+  let blameText = $state("");
+  let outlineSymbols = $state<SymbolItem[]>([]);
+  let treeMenu = $state<null | { path: string; isDir: boolean; x: number; y: number }>(null);
+  let keysOpen = $state(false);
+  const updateDismissKey = "quark.update.dismissed";
+  let updateOffer = $state<UpdateOffer | null>(null);
+  let updateBubble = $state(false);
+  let updateDialog = $state(false);
+  let updateManual = $state(false);
+  let updateProgress = $state<UpdateProgress | null>(null);
+  let updateError = $state("");
+  let updateBusy = $state(false);
+  let extensionBindings = $state<{ command: string; key: string }[]>([]);
+  let fileList: string[] | null = null;
+  let workspaceSymbolTimer: ReturnType<typeof setTimeout> | undefined;
+  let blameTimer: ReturnType<typeof setTimeout> | undefined;
+  const views = new Map<string, EditorView>();
+  let editorConfig = $state<EditorConfig | null>(null);
+  let diagnostics = $state<Record<string, { path: string; items: LspDiagnostic[] }>>({});
+  let missingServers = $state<Record<string, boolean>>({});
+  let problemsOpen = $state(false);
+  let diffView = $state<DiffSides | null>(null);
+  let caretLine = $state(1);
+  let caretColumn = $state(1);
+  let firstVisibleLine = $state(1);
+  let gitReady = $state(false);
+  let gitBranch = $state("");
+  let gitBranchNames = $state<string[]>([]);
+  let gitLogEntries = $state<GitLogEntry[]>([]);
+  let gitOutput = $state("");
+  let autoSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  let reloadRequest = $state<null | { path: string; name: string; resolve: (choice: "reload" | "keep") => void }>(null);
+  const stamps = new Map<string, number>();
+  const documentVersions = new Map<string, number>();
+  let changeTimer: ReturnType<typeof setTimeout> | undefined;
+  let prompt = $state<null | { message: string; resolve: (choice: SaveChoice) => void }>(null);
+  let terminalApi = $state<{ open: () => void; closeActive: () => void; run: (line: string) => Promise<void> } | null>(null);
+  let focusedPath = $derived(focusedPane === "secondary" && secondaryPath ? secondaryPath : activePath);
+  let active = $derived(tabs.find((tab) => tab.path === focusedPath) ?? null);
+  let primaryTab = $derived(tabs.find((tab) => tab.path === activePath) ?? null);
+  let secondaryTab = $derived(tabs.find((tab) => tab.path === secondaryPath) ?? null);
+  const previewTab = $derived(focusedPane === "secondary" && secondaryTab ? secondaryTab : primaryTab);
+  const markdownHtml = $derived(
+    markdownPreview && previewTab?.languageId === "markdown" ? renderMarkdown(previewTab.content) : "",
+  );
+  const editorCrumbs = $derived.by(() => {
+    if (!active || active.imageUrl) return [];
+    const symbols = breadcrumbAt(outlineSymbols, caretLine);
+    if (symbols.length > 0) return symbols;
+    return indentTrail(active.content, caretLine);
+  });
+  const stickyLines = $derived.by(() => {
+    if (!active || active.imageUrl) return [];
+    const lines = active.content.split(/\r?\n/);
+    return editorCrumbs
+      .filter((crumb) => crumb.line < firstVisibleLine)
+      .slice(-3)
+      .map((crumb) => ({ line: crumb.line, text: lines[crumb.line - 1] ?? "" }));
+  });
+  let resolvedBindings = $derived(resolveBindings(settings.keybindings, extensionBindings));
+  let editorKeymap = $derived(bindingKeymap(resolvedBindings));
+  let commands = $state(listCommands());
+  let recentFileItems = $derived(recentFiles.map((path) => ({ path, label: fileName(path) })));
+  let recentFolderItems = $derived(recentFolders.map((path) => ({ path, label: fileName(path) })));
+  let effectiveIndent = $derived(indentOverride(settings, editorConfig));
+  const noDiagnostics: LspDiagnostic[] = [];
+  let activeDiagnostics = $derived(focusedPath ? (diagnostics[pathKey(focusedPath)]?.items ?? noDiagnostics) : noDiagnostics);
+  function fileDiagnostics(path: string): LspDiagnostic[] {
+    return diagnostics[pathKey(path)]?.items ?? noDiagnostics;
+  }
+  let problemItems = $derived(
+    focusedPath ? activeDiagnostics.map((diagnostic) => ({ path: focusedPath, diagnostic })) : [],
+  );
+  let themeChoices = $derived.by(() => {
+    themeRevision;
+    const extra = listThemes().filter((theme) => !builtinThemes.some((item) => item.id === theme.id));
+    const choices = [...builtinThemes, ...extra].map((theme) => ({ id: theme.id, name: theme.name }));
+    if (!choices.some((theme) => theme.id === settings.theme)) {
+      choices.unshift({ id: settings.theme, name: settings.theme });
+    }
+    return choices;
+  });
+
+  unregisterExtension("builtin");
+  unregisterExtension("editor.core");
+  registerExtension(builtinExtension((source) => formatRust(source)));
+  registerExtension({
+    id: "editor.core",
+    commands: [
+      { id: "editor.save", title: "Save", run: () => saveActive() },
+      { id: "editor.format", title: "Format Document", run: () => formatActive() },
+    ],
+  });
+  commands = listCommands();
+
+  $effect(() => {
+    themeRevision;
+    const theme = resolveTheme(settings.theme, listThemes());
+    applyTheme(theme);
+    activeTheme = theme;
+  });
+
+  $effect(() => {
+    if (!acceptSessionWrites) return;
+    saveSession({
+      workspace: rootPath,
+      activePath,
+      recentFiles,
+      recentFolders,
+      tabs: tabs.map((tab) => ({
+        path: tab.path,
+        cursor: tab.cursor,
+        scrollTop: tab.scrollTop,
+        dirtyContent: tab.content === tab.savedContent ? null : tab.content,
+      })),
+    });
+  });
+
+  function pathKey(path: string) {
+    return path.replace(/\\/g, "/").toLowerCase();
+  }
+
+  function serverFamily(languageId: string): "rust" | "typescript" | "python" | "go" | "clangd" | null {
+    const language = lspLanguage(languageId);
+    if (!language) return null;
+    if (language === "rust") return "rust";
+    if (language === "python") return "python";
+    if (language === "go") return "go";
+    if (language === "c" || language === "cpp" || language === "objectivec" || language === "objectivecpp") return "clangd";
+    return "typescript";
+  }
+
+  function lspLanguage(languageId: string): string | null {
+    switch (languageId) {
+      case "rust":
+        return "rust";
+      case "javascript":
+        return "javascript";
+      case "jsx":
+        return "javascriptreact";
+      case "typescript":
+        return "typescript";
+      case "tsx":
+        return "typescriptreact";
+      case "python":
+        return "python";
+      case "go":
+        return "go";
+      case "c":
+        return "c";
+      case "cpp":
+        return "cpp";
+      case "objectivec":
+        return "objectivec";
+      case "objectivecpp":
+        return "objectivecpp";
+      default:
+        return null;
+    }
+  }
+
+  function rememberCommand(id: string) {
+    const existing = recentCommandIds.indexOf(id);
+    if (existing !== -1) recentCommandIds.splice(existing, 1);
+    recentCommandIds.unshift(id);
+    recentCommandIds.splice(8);
+  }
+
+  async function fileIsReadOnly(path: string): Promise<boolean> {
+    try {
+      return (await fileStamp(path)).size >= READ_ONLY_BYTES;
+    } catch {
+      return false;
+    }
+  }
+
+  const languageExtensions = new Map<string, Extension>();
+  const plainTextLanguage: Extension = [];
+
+  function languageExtension(path: string): Extension {
+    const language = languageForPath(path);
+    if (!language) return plainTextLanguage;
+    const cached = languageExtensions.get(language.id);
+    if (cached) return cached;
+    const loaded = language.load();
+    languageExtensions.set(language.id, loaded);
+    return loaded;
+  }
+
+  function textAfterOpen(path: string, languageId: string | null, content: string) {
+    let next = content;
+    applyOpenFileHooks({
+      path,
+      languageId,
+      getContent: () => next,
+      setContent: (value) => {
+        next = value;
+      },
+    });
+    return next;
+  }
+
+  function report(message: string, isError: boolean) {
+    status = message;
+    statusIsError = isError;
+    const token = ++statusToken;
+    if (!message) return;
+    window.setTimeout(() => {
+      if (token !== statusToken) return;
+      status = "";
+      statusIsError = false;
+    }, isError ? 6000 : 4000);
+  }
+
+  async function refreshProjectKind() {
+    if (!rootPath) {
+      hasHtml = false;
+      return;
+    }
+    try {
+      hasHtml = await workspaceHasHtml();
+    } catch {
+      hasHtml = false;
+    }
+  }
+
+  async function toggleLive() {
+    try {
+      if (livePort) {
+        await liveStop();
+        livePort = null;
+        report("Live server stopped", false);
+        return;
+      }
+      const port = await liveStart();
+      livePort = port;
+      report(`Live at http://127.0.0.1:${port}/`, false);
+    } catch (error) {
+      livePort = await liveStatus().catch(() => null);
+      report(errorMessage(error), true);
+    }
+  }
+
+  function updateSettings(next: Settings) {
+    settings = saveSettings(next);
+  }
+
+  function askSave(message: string): Promise<SaveChoice> {
+    return new Promise((resolve) => {
+      prompt = { message, resolve };
+    });
+  }
+
+  function chooseSave(choice: SaveChoice) {
+    const current = prompt;
+    prompt = null;
+    current?.resolve(choice);
+  }
+
+  async function settleDirty(message: string): Promise<boolean> {
+    const dirty = tabs.filter((tab) => tab.content !== tab.savedContent);
+    if (dirty.length === 0) return true;
+    const choice = await askSave(message);
+    if (choice === "cancel") return false;
+    if (choice === "save") {
+      try {
+        for (const tab of dirty) await saveTab(tab);
+      } catch (error) {
+        report(errorMessage(error), true);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function setExplorerSelection(items: { path: string; isDir: boolean }[]) {
+    selectedPaths = items;
+    const anchor = items.at(-1);
+    selectedPath = anchor?.path ?? null;
+    selectedIsDir = anchor?.isDir ?? false;
+  }
+
+  function selectExplorerItem(path: string, isDir: boolean) {
+    setExplorerSelection([{ path, isDir }]);
+  }
+
+  function toggleExplorerItem(path: string, isDir: boolean) {
+    const exists = selectedPaths.some((item) => pathsEqual(item.path, path));
+    const next = exists
+      ? selectedPaths.filter((item) => !pathsEqual(item.path, path))
+      : [...selectedPaths, { path, isDir }];
+    if (!exists || pathsEqual(selectedPath, path)) setExplorerSelection(next);
+    else selectedPaths = next;
+  }
+
+  function selectionRoots(items: { path: string; isDir: boolean }[]) {
+    return items.filter(
+      (item) => !items.some((other) => other.isDir && !pathsEqual(other.path, item.path) && isInside(other.path, item.path)),
+    );
+  }
+
+  function parentForCreate(): string | null {
+    if (!rootPath) return null;
+    if (!selectedPath) return rootPath;
+    if (selectedIsDir) return selectedPath;
+    const parent = directoryName(selectedPath);
+    return parent || rootPath;
+  }
+
+  async function refreshTree(parent: string) {
+    if (rootPath && parent === rootPath) {
+      rootEntries = await listDir(parent);
+    }
+    treeRevision += 1;
+  }
+
+  async function loadPackageScripts() {
+    if (!rootPath) {
+      packageScriptNames = [];
+      return;
+    }
+    try {
+      packageScriptNames = packageScripts(await readFile(joinPath(rootPath, "package.json")));
+    } catch {
+      packageScriptNames = [];
+    }
+  }
+
+  async function openWorkspace(path: string) {
+    const ok = await settleDirty("Save changes before opening another folder?");
+    if (!ok) return;
+    try {
+      rootEntries = await setWorkspace(path);
+      rootPath = path;
+      treeCollapsed = false;
+      setExplorerSelection([]);
+      for (const tab of tabs) releaseImage(tab);
+      tabs = [];
+      activePath = null;
+      secondaryPath = null;
+      focusedPane = "primary";
+      invalidateFiles();
+      diagnostics = {};
+      missingServers = {};
+      stamps.clear();
+      documentVersions.clear();
+      diffView = null;
+      recentFolders = remember(recentFolders, path, RECENT_FOLDER_LIMIT);
+      await loadEditorConfig(path);
+      await refreshGit();
+      await loadPackageScripts();
+      livePort = null;
+      await refreshProjectKind();
+      report("", false);
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function closeFolder() {
+    if (!rootPath) return;
+    const keepWorkspace = tabs.length > 0;
+    rootPath = null;
+    rootEntries = [];
+    setExplorerSelection([]);
+    treeCollapsed = false;
+    dropTarget = null;
+    packageScriptNames = [];
+    editorConfig = null;
+    fileList = null;
+    gitChanges = [];
+    gitFiles = {};
+    gitReady = false;
+    gitBranch = "";
+    gitBranchNames = [];
+    gitLogEntries = [];
+    gitOutput = "";
+    livePort = null;
+    hasHtml = false;
+    void liveStop().catch(() => undefined);
+    if (keepWorkspace) return;
+    try {
+      await clearWorkspace();
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function openFolder() {
+    const selected = await open({ directory: true, multiple: false, title: "Open folder" });
+    if (typeof selected !== "string") return;
+    await openWorkspace(selected);
+  }
+
+  async function openSingleFile() {
+    const selected = await open({ directory: false, multiple: false, title: "Open file" });
+    if (typeof selected !== "string") return;
+    await openRecentFile(selected);
+  }
+
+  async function openRecentFile(path: string) {
+    if (!(rootPath && isInside(rootPath, path))) {
+      try {
+        await allowFile(path);
+      } catch (error) {
+        report(errorMessage(error), true);
+        return;
+      }
+    }
+    await openFile(path);
+  }
+
+  function askRename(path: string) {
+    nameError = "";
+    sidebarMode = "files";
+    treeCollapsed = false;
+    nameRequest = { kind: "rename", path };
+  }
+
+  function askCreate(kind: "file" | "dir") {
+    if (!rootPath) {
+      report("Open a folder first", true);
+      return;
+    }
+    nameError = "";
+    sidebarMode = "files";
+    treeCollapsed = false;
+    nameRequest = { kind, path: parentForCreate() ?? rootPath };
+  }
+
+  async function submitName(name: string) {
+    const request = nameRequest;
+    const parent =
+      request && (request.kind === "file" || request.kind === "dir") ? request.path ?? parentForCreate() : parentForCreate();
+    if (!parent || !request) return;
+    nameError = "";
+    const path = joinPath(parent, name);
+    try {
+      if (request.kind === "file") {
+        await createFile(path);
+        await refreshTree(parent);
+        nameRequest = null;
+        invalidateFiles();
+        await openFile(path);
+        void refreshProjectKind();
+      } else {
+        await createDir(path);
+        await refreshTree(parent);
+        invalidateFiles();
+        selectedPath = path;
+        selectedIsDir = true;
+        selectedPaths = [{ path, isDir: true }];
+        nameRequest = null;
+        void refreshProjectKind();
+        report("Folder created", false);
+      }
+    } catch (error) {
+      nameError = errorMessage(error);
+    }
+  }
+
+  function releaseImage(tab: Tab) {
+    if (tab.imageUrl) URL.revokeObjectURL(tab.imageUrl);
+  }
+
+  async function loadImageUrl(path: string): Promise<string> {
+    const type = imageMediaType(path);
+    if (!type) throw new Error("Not an image");
+    const encoded = await readFileBase64(path);
+    return URL.createObjectURL(base64ToBlob(encoded, type));
+  }
+
+  function imageTab(path: string, url: string, cursor = 0, scrollTop = 0): Tab {
+    return {
+      path,
+      name: fileName(path),
+      content: "",
+      savedContent: "",
+      languageId: "image",
+      languageName: "Image",
+      cursor,
+      scrollTop,
+      revision: 1,
+      imageUrl: url,
+      readOnly: false,
+    };
+  }
+
+  function openTreeMenu(path: string, isDir: boolean, x: number, y: number) {
+    if (!selectedPaths.some((item) => pathsEqual(item.path, path))) selectExplorerItem(path, isDir);
+    else {
+      selectedPath = path;
+      selectedIsDir = isDir;
+    }
+    const menuWidth = 168;
+    const menuHeight = 148;
+    const left = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - menuWidth - 8));
+    const top = Math.min(Math.max(8, y), Math.max(8, window.innerHeight - menuHeight - 8));
+    treeMenu = { path, isDir, x: left, y: top };
+  }
+
+  async function openFile(path: string) {
+    selectExplorerItem(path, false);
+    recentFiles = remember(recentFiles, path, RECENT_FILE_LIMIT);
+    if (imageMediaType(path)) {
+      const existing = tabs.find((tab) => tab.path === path);
+      if (existing) {
+        selectTab(path);
+        report("", false);
+        return;
+      }
+      try {
+        const url = await loadImageUrl(path);
+        tabs = [...tabs, imageTab(path, url)];
+        assignFocused(path);
+        report("", false);
+      } catch (error) {
+        report(errorMessage(error), true);
+      }
+      return;
+    }
+    const existing = tabs.find((tab) => tab.path === path);
+    if (existing) {
+      selectTab(path);
+      return;
+    }
+    try {
+      const readOnly = await fileIsReadOnly(path);
+      const disk = await readFile(path);
+      const language = languageForPath(path);
+      const content = textAfterOpen(path, language?.id ?? null, disk);
+      tabs = [
+        ...tabs,
+        {
+          path,
+          name: fileName(path),
+          content,
+          savedContent: disk,
+          languageId: language?.id ?? "plaintext",
+          languageName: language?.name ?? "Plain Text",
+          cursor: 0,
+          scrollTop: 0,
+          revision: 1,
+          imageUrl: null,
+          readOnly,
+        },
+      ];
+      assignFocused(path);
+      bump(path, "start");
+      void rememberStamp(path);
+      void syncDocument(tabs.find((tab) => tab.path === path)!, "open");
+      report("", false);
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  function selectTab(path: string) {
+    assignFocused(path);
+    const tab = tabs.find((item) => item.path === path);
+    if (tab?.imageUrl) return;
+    bump(path, "restore");
+  }
+
+  async function closeTab(path: string) {
+    const tab = tabs.find((item) => item.path === path);
+    if (!tab) return;
+    if (tab.content !== tab.savedContent) {
+      const choice = await askSave(`${tab.name} has unsaved changes.`);
+      if (choice === "cancel") return;
+      if (choice === "save") {
+        try {
+          await saveTab(tab);
+        } catch (error) {
+          report(errorMessage(error), true);
+          return;
+        }
+      }
+    }
+    releaseImage(tab);
+    const index = tabs.findIndex((item) => item.path === path);
+    const remaining = tabs.filter((item) => item.path !== path);
+    const closing = tabs.find((item) => item.path === path);
+    if (closing) void syncDocument(closing, "close");
+    tabs = remaining;
+    views.delete(path);
+    if (remaining.length === 0 && !rootPath) void clearWorkspace().catch((error) => report(errorMessage(error), true));
+    if (secondaryPath === path) {
+      secondaryPath = null;
+      if (focusedPane === "secondary") focusedPane = "primary";
+    }
+    if (activePath !== path) return;
+    const next = remaining[index] ?? remaining[index - 1];
+    activePath = next?.path ?? null;
+    if (next) bump(next.path, "restore");
+  }
+
+  function onEditorChange(path: string, next: string) {
+    const index = tabs.findIndex((tab) => tab.path === path);
+    if (index === -1 || tabs[index].content === next) return;
+    const current = tabs[index];
+    current.content = next;
+    if (settings.autoSave && !current.readOnly && !current.imageUrl) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = setTimeout(() => {
+        void saveTab(current)
+          .then(() => report("Saved", false))
+          .catch((error) => report(errorMessage(error), true));
+      }, 1000);
+    }
+    const language = lspLanguage(current.languageId);
+    if (!language) return;
+    clearTimeout(changeTimer);
+    changeTimer = setTimeout(() => {
+      void syncDocument(current, "change");
+    }, 300);
+  }
+
+  function onEditorCursor(path: string, head: number, scrollTop: number, line: number, column: number, firstVisible: number) {
+    const tab = tabs.find((item) => item.path === path);
+    if (!tab) return;
+    if (tab.cursor !== head || tab.scrollTop !== scrollTop) {
+      tab.cursor = head;
+      tab.scrollTop = scrollTop;
+    }
+    if (path !== focusedPath) return;
+    caretLine = line;
+    caretColumn = column;
+    firstVisibleLine = firstVisible;
+    clearTimeout(blameTimer);
+    blameTimer = setTimeout(() => void loadBlame(path, line), 200);
+  }
+
+  async function saveTab(tab: Tab) {
+    if (tab.imageUrl) return;
+    if (tab.readOnly) {
+      report("This file is read-only", true);
+      return;
+    }
+    if (settings.formatOnSave) {
+      const formatter = formatterFor(tab.languageId);
+      if (formatter) {
+        try {
+          const formatted = await formatter.format(tab.content);
+          if (formatted !== tab.content) {
+            tab.content = formatted;
+            bump(tab.path, "preserve");
+          }
+        } catch (error) {
+          report(errorMessage(error), true);
+        }
+      }
+    }
+    if (tab.content !== tab.savedContent) {
+      try {
+        await historyRecord(tab.path, tab.savedContent);
+      } catch (error) {
+        report(errorMessage(error), true);
+      }
+    }
+    await writeFile(tab.path, tab.content);
+    tab.savedContent = tab.content;
+    await rememberStamp(tab.path);
+    if (reloadRequest?.path === tab.path) {
+      const current = reloadRequest;
+      reloadRequest = null;
+      current.resolve("keep");
+    }
+    await refreshGit();
+    await syncDocument(tab, "save");
+    if (fileName(tab.path).toLowerCase() === "package.json") await loadPackageScripts();
+  }
+
+  async function saveActive() {
+    const tab = tabs.find((item) => item.path === focusedPath);
+    if (!tab) {
+      report("No file open", true);
+      return;
+    }
+    if (tab.imageUrl || tab.readOnly) {
+      if (tab.readOnly) report("This file is read-only", true);
+      return;
+    }
+    try {
+      await saveTab(tab);
+      report("Saved", false);
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function formatActive() {
+    const tab = tabs.find((item) => item.path === focusedPath);
+    if (!tab) {
+      report("No file open", true);
+      return;
+    }
+    const formatter = formatterFor(tab.languageId);
+    if (!formatter) {
+      report(`No formatter for ${tab.languageName}`, true);
+      return;
+    }
+    try {
+      const formatted = await formatter.format(tab.content);
+      if (formatted !== tab.content) {
+        tab.content = formatted;
+        bump(tab.path, "preserve");
+      }
+      report("Formatted", false);
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function runEdit(action: EditorAction) {
+    const view = focusedView();
+    if (!view || !active) return;
+    try {
+      await performEditorAction(view, action);
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function runCommand(id: string) {
+    const command = commandById(id);
+    if (!command) return;
+    const tab = tabs.find((item) => item.path === focusedPath) ?? null;
+    try {
+      await command.run({
+        path: tab?.path ?? null,
+        languageId: tab?.languageId ?? null,
+        getContent: () => tab?.content ?? "",
+        setContent: (next) => {
+          if (!tab) {
+            report("Open a file first", true);
+            return;
+          }
+          tab.content = next;
+          bump(tab.path, "preserve");
+        },
+      });
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function openAtLine(match: SearchMatch) {
+    findOpen = false;
+    await openFile(match.path);
+    cursorLine = match.line;
+    bump(match.path, "line");
+  }
+
+  async function openHistory() {
+    if (!focusedPath) return;
+    try {
+      historyEntries = await historyList(focusedPath);
+      historyOpen = true;
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function restoreHistory(id: string) {
+    const tab = tabs.find((item) => item.path === focusedPath);
+    if (!tab) return;
+    try {
+      tab.content = await historyRead(tab.path, id);
+      bump(tab.path, "preserve");
+      historyOpen = false;
+      report("History restored", false);
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  function openPalette() {
+    const builtin: PaletteItem[] = [
+      { id: "file.new", title: "New File", run: () => askCreate("file") },
+      { id: "file.folder", title: "New Folder", run: () => askCreate("dir") },
+      { id: "file.open", title: "Open Folder", run: () => void openFolder() },
+      { id: "file.openFile", title: "Open File", run: () => void openSingleFile() },
+      { id: "file.save", title: "Save", run: () => void saveActive() },
+      { id: "file.history", title: "Local History", run: () => void openHistory() },
+      { id: "file.close", title: "Close Tab", run: () => activePath && void closeTab(activePath) },
+      { id: "edit.undo", title: "Undo", run: () => void runEdit("undo") },
+      { id: "edit.redo", title: "Redo", run: () => void runEdit("redo") },
+      { id: "edit.find", title: "Find", run: () => void runEdit("find") },
+      { id: "edit.replace", title: "Replace", run: () => void runEdit("replace") },
+      { id: "edit.goto", title: "Go to Line", run: () => void runEdit("gotoLine") },
+      { id: "edit.format", title: "Format Document", run: () => void formatActive() },
+      { id: "edit.comment", title: "Toggle Comment", run: () => void runEdit("comment") },
+      { id: "edit.duplicate", title: "Duplicate Line", run: () => void runEdit("duplicate") },
+      { id: "view.find", title: "Find in Files", run: () => (findOpen = true) },
+      { id: "preferences.settings", title: "Settings", run: () => (settingsOpen = true) },
+      { id: "preferences.extensions", title: "Extensions", run: () => void showExtensions() },
+    ];
+    const extra = listCommands()
+      .filter((command) => command.id !== "editor.save" && command.id !== "editor.format")
+      .map((command) => ({
+        id: command.id,
+        title: command.title,
+        run: () => runCommand(command.id),
+      }));
+    paletteItems = [...builtin, ...extra].map((item) => ({
+      ...item,
+      recent: recentCommandIds.includes(item.id),
+    }));
+    pickerTitle = "Command Palette";
+    pickerPlaceholder = "Type a command";
+    pickerQuery = null;
+    paletteOpen = true;
+  }
+
+  async function refreshExtensions() {
+    const loaded = await activateInstalledExtensions({
+      list: listExtensions,
+      read: readExtensionFile,
+      disabled: loadDisabledExtensions(),
+    });
+    installed = loaded.filter((item) => item.id !== "extensions" || item.error);
+    extensionBindings = loaded.filter((item) => item.enabled).flatMap((item) => item.keybindings);
+    themeRevision += 1;
+    commands = listCommands();
+    const warnings = loaded.map((item) => item.error).filter(Boolean);
+    extensionMessage = warnings.join(" ");
+    if (warnings.length > 0) report(warnings.join(" "), true);
+  }
+
+  async function showExtensions() {
+    extensionsOpen = true;
+    await refreshExtensions();
+  }
+
+  async function addExtension() {
+    const selected = await open({ directory: true, multiple: false, title: "Add extension" });
+    if (typeof selected !== "string") return;
+    try {
+      await installExtension(selected);
+      await refreshExtensions();
+      extensionMessage = "Extension added";
+    } catch (error) {
+      extensionMessage = errorMessage(error);
+    }
+  }
+
+  async function removeExtension(id: string) {
+    try {
+      await removeInstalledExtension(id);
+      await refreshExtensions();
+      extensionMessage = "Extension removed";
+    } catch (error) {
+      extensionMessage = errorMessage(error);
+    }
+  }
+
+  async function restoreSession() {
+    const session = loadSession();
+    recentFiles = session.recentFiles;
+    recentFolders = session.recentFolders;
+    if (session.workspace) {
+      try {
+        rootEntries = await setWorkspace(session.workspace);
+        rootPath = session.workspace;
+        void refreshProjectKind();
+      } catch {
+        rootPath = null;
+      }
+    }
+    const opened: Tab[] = [];
+    for (const item of session.tabs) {
+      try {
+        if (!(rootPath && isInside(rootPath, item.path))) await allowFile(item.path);
+        if (imageMediaType(item.path)) {
+          opened.push(imageTab(item.path, await loadImageUrl(item.path), item.cursor, item.scrollTop));
+          continue;
+        }
+        const readOnly = await fileIsReadOnly(item.path);
+        const disk = await readFile(item.path);
+        const language = languageForPath(item.path);
+        opened.push({
+          path: item.path,
+          name: fileName(item.path),
+          content: textAfterOpen(item.path, language?.id ?? null, item.dirtyContent ?? disk),
+          savedContent: disk,
+          languageId: language?.id ?? "plaintext",
+          languageName: language?.name ?? "Plain Text",
+          cursor: item.cursor,
+          scrollTop: item.scrollTop,
+          revision: 1,
+          imageUrl: null,
+          readOnly,
+        });
+      } catch {
+        continue;
+      }
+    }
+    tabs = opened;
+    if (rootPath) {
+      await loadEditorConfig(rootPath);
+      await refreshGit();
+    }
+    for (const tab of opened) {
+      await rememberStamp(tab.path);
+      if (!tab.imageUrl) await syncDocument(tab, "open");
+    }
+    const next = opened.find((tab) => tab.path === session.activePath) ?? opened[0];
+    if (next) {
+      activePath = next.path;
+      bump(next.path, "restore");
+    }
+  }
+
+  async function loadEditorConfig(root: string) {
+    try {
+      const source = await readFile(joinPath(root, ".editorconfig"));
+      editorConfig = await parseEditorConfig(source);
+    } catch {
+      editorConfig = null;
+    }
+  }
+
+  async function refreshGit() {
+    if (!rootPath) {
+      gitChanges = [];
+      gitFiles = {};
+      gitReady = false;
+      gitBranch = "";
+      gitBranchNames = [];
+      gitLogEntries = [];
+      return;
+    }
+    try {
+      const changes = await gitStatus();
+      const next: Record<string, GitStatus> = {};
+      for (const change of changes) next[pathKey(change.path)] = change.status;
+      gitChanges = changes;
+      gitFiles = next;
+    } catch {
+      gitChanges = [];
+      gitFiles = {};
+    }
+    try {
+      const info = await gitBranches();
+      gitReady = true;
+      gitBranch = info.current;
+      gitBranchNames = info.names;
+      gitLogEntries = await gitLog();
+    } catch {
+      gitReady = false;
+      gitBranch = "";
+      gitBranchNames = [];
+      gitLogEntries = [];
+    }
+  }
+
+  async function checkoutBranch(name: string) {
+    try {
+      await gitCheckout(name);
+      await refreshGit();
+      report(`Checked out ${name}`, false);
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function transferGit(action: "push" | "pull") {
+    try {
+      gitOutput = action === "push" ? await gitPush() : await gitPull();
+      await refreshGit();
+      report(action === "push" ? "Pushed" : "Pulled", false);
+    } catch (error) {
+      gitOutput = errorMessage(error);
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function rememberStamp(path: string) {
+    try {
+      stamps.set(path, (await fileStamp(path)).modifiedMs);
+    } catch {
+      stamps.delete(path);
+    }
+  }
+
+  function askReload(path: string, name: string): Promise<"reload" | "keep"> {
+    return new Promise((resolve) => {
+      reloadRequest = { path, name, resolve };
+    });
+  }
+
+  async function reloadTab(path: string) {
+    const tab = tabs.find((item) => item.path === path);
+    if (!tab) return;
+    if (tab.imageUrl) {
+      const url = await loadImageUrl(path);
+      releaseImage(tab);
+      tab.imageUrl = url;
+      await rememberStamp(path);
+      return;
+    }
+    const text = await readFile(path);
+    tab.content = text;
+    tab.savedContent = text;
+    if (activePath === path || secondaryPath === path) bump(path, "preserve");
+    await rememberStamp(path);
+    await syncDocument(tab, "open");
+  }
+
+  async function pollStamps() {
+    if (reloadRequest) return;
+    for (const tab of [...tabs]) {
+      let modified = 0;
+      try {
+        modified = (await fileStamp(tab.path)).modifiedMs;
+      } catch {
+        continue;
+      }
+      const previous = stamps.get(tab.path);
+      if (previous === undefined) {
+        stamps.set(tab.path, modified);
+        continue;
+      }
+      if (previous === modified) continue;
+      if (tab.content === tab.savedContent) {
+        await reloadTab(tab.path);
+      } else {
+        const choice = await askReload(tab.path, tab.name);
+        reloadRequest = null;
+        if (choice === "reload") await reloadTab(tab.path);
+        else if (stamps.get(tab.path) === previous) stamps.set(tab.path, modified);
+      }
+    }
+  }
+
+  async function syncDocument(tab: { path: string; languageId: string; content: string }, kind: "open" | "change" | "save" | "close") {
+    if (!rootPath || !isInside(rootPath, tab.path)) return;
+    const language = lspLanguage(tab.languageId);
+    if (!language) return;
+    const version = (documentVersions.get(tab.path) ?? 0) + (kind === "close" ? 0 : 1);
+    documentVersions.set(tab.path, version);
+    try {
+      if (kind === "open") {
+        const opened = await lspOpen(tab.path, language, tab.content, version);
+        const family = serverFamily(tab.languageId) ?? language;
+        if (opened.available) {
+          if (missingServers[family]) {
+            const next = { ...missingServers };
+            delete next[family];
+            missingServers = next;
+          }
+        } else {
+          missingServers = { ...missingServers, [family]: true };
+        }
+      } else if (kind === "change") {
+        await lspChange(tab.path, language, tab.content, version);
+      } else if (kind === "save") {
+        await lspSave(tab.path, language, tab.content);
+      } else {
+        await lspClose(tab.path, language);
+        documentVersions.delete(tab.path);
+      }
+    } catch (error) {
+      if (kind === "open") {
+        const family = serverFamily(tab.languageId) ?? language;
+        missingServers = { ...missingServers, [family]: true };
+      }
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function showChanges() {
+    if (!focusedPath) return;
+    const tab = tabs.find((item) => item.path === focusedPath);
+    try {
+      const before = await gitHeadFile(focusedPath);
+      const after = tab && !tab.imageUrl ? tab.content : await readFile(focusedPath);
+      diffView = { name: fileName(focusedPath), before, after };
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function applyReplace(query: string, replacement: string, options: TextMatchOptions) {
+    const skip = tabs.filter((tab) => tab.content !== tab.savedContent).map((tab) => tab.path);
+    const result = await replaceApply(query, replacement, skip, options);
+    for (const tab of tabs) {
+      if (skip.includes(tab.path)) continue;
+      try {
+        const text = await readFile(tab.path);
+        if (text !== tab.content) {
+          tab.content = text;
+          tab.savedContent = text;
+          bump(tab.path, "preserve");
+        }
+      } catch {
+        continue;
+      }
+    }
+    await refreshGit();
+    return `Replaced ${result.replacements} in ${result.files} files. Skipped ${result.skipped}.`;
+  }
+
+  function reorderTabs(from: string, to: string) {
+    if (from === to) return;
+    const next = [...tabs];
+    const fromIndex = next.findIndex((tab) => tab.path === from);
+    const toIndex = next.findIndex((tab) => tab.path === to);
+    if (fromIndex < 0 || toIndex < 0) return;
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
+    tabs = next;
+  }
+
+  function bump(path: string, mode: "start" | "preserve" | "restore" | "line") {
+    cursor = mode;
+    const tab = tabs.find((item) => item.path === path);
+    if (tab) tab.revision += 1;
+  }
+
+  function jumpToLine(line: number) {
+    cursorLine = line;
+    if (focusedPath) bump(focusedPath, "line");
+  }
+
+  function assignFocused(path: string) {
+    if (focusedPane === "secondary" && secondaryPath) {
+      if (path === activePath) {
+        focusedPane = "primary";
+        return;
+      }
+      secondaryPath = path;
+      return;
+    }
+    if (secondaryPath && path === secondaryPath) {
+      focusedPane = "secondary";
+      return;
+    }
+    activePath = path;
+  }
+
+  function bindView(path: string, view: EditorView) {
+    for (const [key, existing] of views) {
+      if (existing === view) views.delete(key);
+    }
+    views.set(path, view);
+  }
+
+  function focusedView() {
+    return focusedPath ? views.get(focusedPath) : undefined;
+  }
+
+  function caretPosition() {
+    const view = focusedView();
+    if (!view || !active) return null;
+    const language = lspLanguage(active.languageId);
+    if (!language) return null;
+    const head = view.state.selection.main.head;
+    const line = view.state.doc.lineAt(head);
+    return {
+      language,
+      path: active.path,
+      line: line.number - 1,
+      character: head - line.from,
+      anchor: view.state.selection.main.anchor,
+      head,
+    };
+  }
+
+  function invalidateFiles() {
+    fileList = null;
+  }
+
+  async function quickOpen() {
+    if (!rootPath) {
+      report("Open a folder first", true);
+      return;
+    }
+    if (!fileList) fileList = await listWorkspaceFiles();
+    const root = rootPath;
+    const recent = new Set(recentFiles.map((path) => pathKey(path)));
+    paletteItems = fileList.map((relative) => {
+      const path = joinPath(root, relative);
+      return {
+        id: path,
+        title: relative,
+        recent: recent.has(pathKey(path)),
+        run: () => openFile(path),
+      };
+    });
+    pickerTitle = "Go to File";
+    pickerPlaceholder = "File name";
+    pickerQuery = null;
+    paletteOpen = true;
+  }
+
+  async function documentSymbols() {
+    const caret = caretPosition();
+    if (!caret) return;
+    const result = await lspRequest(caret.language, "textDocument/documentSymbol", {
+      textDocument: { uri: pathToUri(caret.path) },
+    });
+    const symbols = flattenSymbols(result);
+    paletteItems = symbols.map((symbol) => ({
+      id: `${symbol.line}:${symbol.name}`,
+      title: symbol.name,
+      run: () => {
+        cursorLine = symbol.line;
+        bump(caret.path, "line");
+      },
+    }));
+    pickerTitle = "Go to Symbol";
+    pickerPlaceholder = "Symbol";
+    pickerQuery = null;
+    paletteOpen = true;
+  }
+
+  function workspaceSymbols() {
+    const caret = caretPosition();
+    if (!caret) return;
+    pickerTitle = "Workspace Symbols";
+    pickerPlaceholder = "Symbol";
+    paletteItems = [];
+    pickerQuery = (query) => {
+      clearTimeout(workspaceSymbolTimer);
+      workspaceSymbolTimer = setTimeout(() => {
+        void lspRequest(caret.language, "workspace/symbol", { query }).then((result) => {
+          const locations = codeLocations(result, uriToPath);
+          paletteItems = locations.map((location) => ({
+            id: `${location.path}:${location.line}`,
+            title: `${fileName(location.path)}:${location.line}`,
+            run: () => openAtLine({ path: location.path, line: location.line, preview: "" }),
+          }));
+        });
+      }, 150);
+    };
+    paletteOpen = true;
+  }
+
+  async function goToDefinition() {
+    const caret = caretPosition();
+    if (!caret) return;
+    const result = await lspRequest(caret.language, "textDocument/definition", {
+      textDocument: { uri: pathToUri(caret.path) },
+      position: { line: caret.line, character: caret.character },
+    });
+    const location = codeLocations(result, uriToPath)[0];
+    if (!location) {
+      report("No definition", true);
+      return;
+    }
+    await openAtLine({ path: location.path, line: location.line, preview: "" });
+  }
+
+  async function findReferences() {
+    const caret = caretPosition();
+    if (!caret) return;
+    const result = await lspRequest(caret.language, "textDocument/references", {
+      textDocument: { uri: pathToUri(caret.path) },
+      position: { line: caret.line, character: caret.character },
+      context: { includeDeclaration: true },
+    });
+    const locations = codeLocations(result, uriToPath);
+    paletteItems = locations.map((location) => ({
+      id: `${location.path}:${location.line}`,
+      title: `${location.path}:${location.line}`,
+      run: () => openAtLine({ path: location.path, line: location.line, preview: "" }),
+    }));
+    pickerTitle = "References";
+    pickerPlaceholder = "Reference";
+    pickerQuery = null;
+    paletteOpen = true;
+  }
+
+  async function renameSymbol() {
+    const caret = caretPosition();
+    if (!caret) return;
+    const prepared = await lspRequest(caret.language, "textDocument/prepareRename", {
+      textDocument: { uri: pathToUri(caret.path) },
+      position: { line: caret.line, character: caret.character },
+    });
+    if (!prepared) {
+      report("Cannot rename this symbol", true);
+      return;
+    }
+    const view = focusedView();
+    const current = view ? view.state.sliceDoc(Math.min(caret.anchor, caret.head), Math.max(caret.anchor, caret.head)) : "";
+    nameError = "";
+    nameRequest = { kind: "symbol", path: current || "symbol" };
+  }
+
+  async function finishRename(nextName: string) {
+    const caret = caretPosition();
+    nameRequest = null;
+    if (!caret) return;
+    const edit = await lspRequest(caret.language, "textDocument/rename", {
+      textDocument: { uri: pathToUri(caret.path) },
+      position: { line: caret.line, character: caret.character },
+      newName: nextName,
+    });
+    await applyServerEdit(edit);
+  }
+
+  async function quickFix() {
+    const caret = caretPosition();
+    if (!caret) return;
+    const diagnosticsForFile = (diagnostics[pathKey(caret.path)]?.items ?? []).map((item) => ({
+      range: {
+        start: { line: item.line - 1, character: item.character },
+        end: {
+          line: (item.endLine ?? item.line) - 1,
+          character: item.endCharacter ?? item.character + 1,
+        },
+      },
+      message: item.message,
+      severity: item.severity,
+    }));
+    const result = await lspRequest(caret.language, "textDocument/codeAction", {
+      textDocument: { uri: pathToUri(caret.path) },
+      range: {
+        start: { line: caret.line, character: caret.character },
+        end: { line: caret.line, character: caret.character },
+      },
+      context: { diagnostics: diagnosticsForFile },
+    });
+    const actions = Array.isArray(result) ? result : [];
+    if (actions.length === 0) {
+      report("No quick fixes", false);
+      return;
+    }
+    paletteItems = actions.map((action, index) => ({
+      id: String(index),
+      title: typeof action.title === "string" ? action.title : "Code action",
+      run: () => {
+        if (action.edit) void applyServerEdit(action.edit);
+        else if (action.command) report("Code action is a server command", true);
+      },
+    }));
+    pickerTitle = "Quick Fix";
+    pickerPlaceholder = "Fix";
+    pickerQuery = null;
+    paletteOpen = true;
+  }
+
+  async function applyServerEdit(edit: unknown) {
+    for (const group of workspaceChanges(edit)) {
+      const path = uriToPath(group.uri);
+      const tab = tabs.find((item) => pathKey(item.path) === pathKey(path));
+      if (tab) {
+        tab.content = applyTextEdits(tab.content, group.edits);
+        bump(tab.path, "preserve");
+        continue;
+      }
+      try {
+        const text = await readFile(path);
+        await writeFile(path, applyTextEdits(text, group.edits));
+      } catch (error) {
+        report(errorMessage(error), true);
+      }
+    }
+  }
+
+  async function loadBlame(path: string, line: number) {
+    try {
+      const blame = await gitBlame(path, line);
+      blameText = focusedPath === path && blame.author ? `${blame.author} · ${blame.summary}` : "";
+    } catch {
+      blameText = "";
+    }
+  }
+
+  async function stageFile(path: string) {
+    try {
+      await gitAdd(path);
+      await refreshGit();
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function unstageFile(path: string) {
+    try {
+      await gitUnstage(path);
+      await refreshGit();
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function discardFile(path: string) {
+    const change = gitChanges.find((item) => item.path === path);
+    if (!change) return;
+    if (!(await confirmChoice(`Discard changes in ${fileName(path)}?`))) return;
+    try {
+      if (change.status === "untracked") {
+        await deletePath(path);
+        const tab = tabs.find((item) => item.path === path);
+        if (tab) {
+          tab.savedContent = tab.content;
+          await closeTab(path);
+        }
+      } else {
+        await gitDiscard(path);
+        if (tabs.some((tab) => tab.path === path)) await reloadTab(path);
+      }
+      await refreshGit();
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function commitChanges(message: string) {
+    try {
+      await gitCommit(message);
+      await refreshGit();
+      report("Committed", false);
+    } catch (error) {
+      report(errorMessage(error), true);
+      throw error;
+    }
+  }
+
+  function toggleSplit() {
+    if (secondaryPath) {
+      secondaryPath = null;
+      focusedPane = "primary";
+      return;
+    }
+    const other = tabs.find((tab) => tab.path !== activePath);
+    if (!other) {
+      report("Open another file to split", true);
+      return;
+    }
+    secondaryPath = other.path;
+    focusedPane = "secondary";
+  }
+
+  async function copyTreePath(path: string) {
+    treeMenu = null;
+    try {
+      await navigator.clipboard.writeText(path);
+      report("Path copied", false);
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function deleteTreePath(path: string, isDir = false) {
+    const chosen = selectedPaths.some((item) => pathsEqual(item.path, path))
+      ? selectionRoots(selectedPaths)
+      : [{ path, isDir }];
+    treeMenu = null;
+    const affected = tabs.filter((tab) =>
+      chosen.some((item) => pathKey(tab.path) === pathKey(item.path) || isInside(item.path, tab.path)),
+    );
+    for (const tab of affected) {
+      if (tab.content === tab.savedContent) continue;
+      const choice = await askSave(`${tab.name} has unsaved changes.`);
+      if (choice === "cancel") return;
+      if (choice === "save") await saveTab(tab);
+    }
+    const label = chosen.length === 1 ? fileName(chosen[0].path) : `${chosen.length} items`;
+    if (!(await confirmChoice(`Delete ${label}?`))) return;
+    try {
+      for (const item of chosen) await deletePath(item.path);
+      for (const tab of [...affected]) {
+        tab.savedContent = tab.content;
+        await closeTab(tab.path);
+      }
+      selectedPaths = selectedPaths.filter(
+        (item) => !chosen.some((deleted) => pathsEqual(deleted.path, item.path) || (deleted.isDir && isInside(deleted.path, item.path))),
+      );
+      const anchor = selectedPaths.at(-1);
+      selectedPath = anchor?.path ?? null;
+      selectedIsDir = anchor?.isDir ?? false;
+      invalidateFiles();
+      void refreshProjectKind();
+      if (rootPath) await refreshTree(chosen.length === 1 ? directoryName(chosen[0].path) : rootPath);
+      await refreshGit();
+    } catch (error) {
+      report(errorMessage(error), true);
+      if (rootPath) await refreshTree(rootPath);
+    }
+  }
+
+  function retargetOpenPaths(from: string, to: string) {
+    for (const tab of tabs) {
+      const moved = retargetPath(tab.path, from, to);
+      if (moved !== tab.path) {
+        views.delete(tab.path);
+        tab.path = moved;
+        tab.name = fileName(moved);
+      }
+    }
+    if (activePath) activePath = retargetPath(activePath, from, to);
+    if (secondaryPath) secondaryPath = retargetPath(secondaryPath, from, to);
+    selectedPaths = selectedPaths.map((item) => ({ ...item, path: retargetPath(item.path, from, to) }));
+    if (selectedPath) selectedPath = retargetPath(selectedPath, from, to);
+  }
+
+  async function submitTreeName(name: string) {
+    const request = nameRequest;
+    if (!request) return;
+    if (request.kind === "symbol") {
+      await finishRename(name);
+      return;
+    }
+    if ((request.kind === "rename" || request.kind === "duplicate") && request.path) {
+      const next = joinPath(directoryName(request.path), name);
+      nameError = "";
+      try {
+        const target =
+          request.kind === "rename" ? await renamePath(request.path, next) : await duplicatePath(request.path, next);
+        if (request.kind === "rename") retargetOpenPaths(request.path, target);
+        nameRequest = null;
+        invalidateFiles();
+        void refreshProjectKind();
+        await refreshTree(directoryName(target));
+        if (request.kind === "duplicate") await openFile(target);
+      } catch (error) {
+        nameError = errorMessage(error);
+      }
+      return;
+    }
+    await submitName(name);
+  }
+
+  function runWindowCommand(command: string) {
+    rememberCommand(command);
+    if (command === "file.save") void saveActive();
+    else if (command === "edit.format") void formatActive();
+    else if (command === "view.palette") openPalette();
+    else if (command === "file.quickOpen") void quickOpen();
+    else if (command === "edit.symbols") void documentSymbols();
+    else if (command === "edit.workspaceSymbols") workspaceSymbols();
+    else if (command === "edit.definition") void goToDefinition();
+    else if (command === "edit.references") void findReferences();
+    else if (command === "edit.rename") void renameSymbol();
+    else if (command === "edit.quickFix") void quickFix();
+    else void runCommand(command);
+  }
+
+  async function confirmChoice(message: string): Promise<boolean> {
+    try {
+      return await Promise.resolve(window.confirm(message));
+    } catch (error) {
+      report(errorMessage(error), true);
+      return false;
+    }
+  }
+
+  function updateKeybinding(command: string, chord: string | null) {
+    const keybindings = { ...settings.keybindings };
+    if (!chord) delete keybindings[command];
+    else keybindings[command] = chord;
+    updateSettings({ ...settings, keybindings });
+  }
+
+  function startSidebarResize(event: PointerEvent) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = settings.sidebarWidth;
+    const move = (ev: PointerEvent) => {
+      settings.sidebarWidth = clampSidebarWidth(startWidth + ev.clientX - startX);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      updateSettings(settings);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  function startTerminalResize(event: PointerEvent) {
+    event.preventDefault();
+    const startY = event.clientY;
+    const startHeight = settings.terminalHeight;
+    const move = (ev: PointerEvent) => {
+      settings.terminalHeight = clampTerminalHeight(startHeight + startY - ev.clientY);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      updateSettings(settings);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  function newTerminal() {
+    updateSettings({ ...settings, showTerminal: true });
+    terminalApi?.open();
+  }
+
+  async function runPackageScript(name: string) {
+    const command = scriptCommand(name, hostPlatform());
+    if (!command) {
+      report("That script name is not allowed.", true);
+      return;
+    }
+    if (!terminalApi) return;
+    updateSettings({ ...settings, showTerminal: true });
+    await terminalApi.run(`${command}\r`);
+  }
+
+  let treePointer: { path: string; isDir: boolean; id: number; x: number; y: number; active: boolean } | null = null;
+  let suppressTreeClick = false;
+
+  function startTreePointer(event: PointerEvent) {
+    if (event.button !== 0 || sidebarMode !== "files") return;
+    const row = (event.target as Element | null)?.closest<HTMLElement>("[data-drop-path]");
+    const path = row?.dataset.dropPath;
+    if (!path || !row) return;
+    treePointer = { path, isDir: row.dataset.dropDir === "true", id: event.pointerId, x: event.clientX, y: event.clientY, active: false };
+    window.addEventListener("pointermove", trackTreePointer);
+    window.addEventListener("pointerup", finishTreePointer);
+    window.addEventListener("pointercancel", finishTreePointer);
+  }
+
+  function trackTreePointer(event: PointerEvent) {
+    const drag = treePointer;
+    if (!drag || event.pointerId !== drag.id) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    if (!drag.active && dx * dx + dy * dy < 25) return;
+    if (!drag.active) {
+      drag.active = true;
+      draggingPath = drag.path;
+      if (!selectedPaths.some((item) => pathsEqual(item.path, drag.path))) selectExplorerItem(drag.path, drag.isDir);
+      suppressTreeClick = true;
+    }
+    dropTarget = destinationAt(event.clientX, event.clientY);
+  }
+
+  function finishTreePointer(event: PointerEvent) {
+    const drag = treePointer;
+    if (!drag || event.pointerId !== drag.id) return;
+    window.removeEventListener("pointermove", trackTreePointer);
+    window.removeEventListener("pointerup", finishTreePointer);
+    window.removeEventListener("pointercancel", finishTreePointer);
+    treePointer = null;
+    const destination = drag.active ? destinationAt(event.clientX, event.clientY) : null;
+    draggingPath = null;
+    dropTarget = null;
+    if (!drag.active) return;
+    window.setTimeout(() => {
+      suppressTreeClick = false;
+    }, 0);
+    void moveTreeItems(dragSources(drag.path), destination);
+  }
+
+  function swallowTreeClick(event: MouseEvent) {
+    if (!suppressTreeClick) return;
+    suppressTreeClick = false;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function dragSources(path: string): string[] {
+    if (!selectedPaths.some((item) => pathsEqual(item.path, path))) return [path];
+    return selectionRoots(selectedPaths).map((item) => item.path);
+  }
+
+  async function moveTreeItems(sources: string[], destinationDir: string | null) {
+    dropTarget = null;
+    if (!rootPath || !destinationDir || sources.length === 0) return;
+    const movable = sources.filter((source) => {
+      if (pathsEqual(source, destinationDir) || isInside(source, destinationDir)) return false;
+      return !pathsEqual(source, joinPath(destinationDir, fileName(source)));
+    });
+    if (movable.length === 0) {
+      report("Cannot move a folder into itself.", true);
+      return;
+    }
+    let movedCount = 0;
+    try {
+      for (const source of movable) {
+        const moved = await renamePath(source, joinPath(destinationDir, fileName(source)));
+        retargetOpenPaths(source, moved);
+        movedCount += 1;
+      }
+      invalidateFiles();
+      void refreshProjectKind();
+      await refreshTree(rootPath);
+      await refreshGit();
+      report(movedCount === 1 ? "Moved" : `Moved ${movedCount} items`, false);
+    } catch (error) {
+      if (movedCount > 0 && rootPath) {
+        invalidateFiles();
+        await refreshTree(rootPath);
+        await refreshGit();
+      }
+      report(errorMessage(error), true);
+    }
+  }
+
+  $effect(() => {
+    const path = focusedPath;
+    const tab = active;
+    if (!tab || tab.path !== path || tab.imageUrl) {
+      outlineSymbols = [];
+      return;
+    }
+    const text = tab.content;
+    const languageId = tab.languageId;
+    outlineSymbols = outlineFromSource(text, languageId);
+    const language = lspLanguage(languageId);
+    if (!language) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void lspRequest(language, "textDocument/documentSymbol", {
+        textDocument: { uri: pathToUri(path) },
+      })
+        .then((result) => {
+          const remote = flattenSymbols(result);
+          if (!cancelled && focusedPath === path && remote.length > 0) outlineSymbols = remote;
+        })
+        .catch(() => {});
+    }, 500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  });
+
+  function destinationAt(x: number, y: number): string | null {
+    if (!rootPath || sidebarMode !== "files" || !settings.showExplorer) return null;
+    const element = document.elementFromPoint(x, y);
+    if (!element?.closest("[data-explorer]")) return null;
+    const item = element.closest<HTMLElement>("[data-drop-path]");
+    const path = item?.dataset.dropPath;
+    if (!path) return rootPath;
+    if (item?.dataset.dropDir === "true") return path;
+    return directoryName(path) || rootPath;
+  }
+
+  function cssPoint(position: { x: number; y: number }) {
+    const scale = window.devicePixelRatio || 1;
+    return { x: position.x / scale, y: position.y / scale };
+  }
+
+  let acceptingDrop = false;
+
+  async function receiveDrop(sources: string[], destination: string) {
+    if (!acceptingDrop) return;
+    try {
+      const result = await importDropped(sources, destination);
+      if (result.paths.length > 0) {
+        await refreshTree(destination);
+        invalidateFiles();
+        void refreshProjectKind();
+        await refreshGit();
+      }
+      if (result.errors.length > 0) report(result.errors[0], true);
+      else if (result.paths.length === 1) report("Added 1 item", false);
+      else if (result.paths.length > 1) report(`Added ${result.paths.length} items`, false);
+    } catch (error) {
+      report(errorMessage(error), true);
+    } finally {
+      acceptingDrop = false;
+    }
+  }
+
+  function takeDrop(sources: string[], destination: string | null) {
+    dropTarget = null;
+    if (!destination || sources.length === 0 || acceptingDrop) return;
+    acceptingDrop = true;
+    void receiveDrop(sources, destination);
+  }
+
+  async function checkForUpdate(force: boolean) {
+    try {
+      const offer = await updateCheck();
+      updateOffer = offer;
+      if (!offer) {
+        updateBubble = false;
+        if (force) report("Quark is up to date", false);
+        return;
+      }
+      const hidden = localStorage.getItem(updateDismissKey) === offer.latest;
+      updateBubble = force || !hidden;
+    } catch (error) {
+      if (force) report(errorMessage(error), true);
+    }
+  }
+
+  function dismissUpdate() {
+    if (updateOffer) localStorage.setItem(updateDismissKey, updateOffer.latest);
+    updateBubble = false;
+  }
+
+  function startUpdate() {
+    if (!updateOffer || updateBusy) return;
+    updateBubble = false;
+    if (updateOffer.manual) {
+      updateManual = true;
+      return;
+    }
+    updateError = "";
+    updateProgress = { stage: "download", received: 0, total: 0, message: "Downloading" };
+    updateDialog = true;
+    updateBusy = true;
+    void runUpdate();
+  }
+
+  async function runUpdate() {
+    const unlisten = await listen<UpdateProgress>("update-progress", (event) => {
+      updateProgress = event.payload;
+    });
+    try {
+      await updateInstall();
+    } catch (error) {
+      if (updateProgress?.stage !== "restart") updateError = errorMessage(error);
+    } finally {
+      updateBusy = false;
+      unlisten();
+    }
+  }
+
+  function closeUpdate() {
+    if (updateBusy && !updateError) return;
+    updateDialog = false;
+    updateManual = false;
+    updateError = "";
+  }
+
+  onMount(() => {
+    let detachClose: (() => void) | undefined;
+    const onKey = (event: KeyboardEvent) => {
+      const chord = eventChord(event);
+      if (!chord) return;
+      const command = commandForChord(resolveBindings(settings.keybindings, extensionBindings), chord);
+      if (!command || editorCommands.has(command)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      runWindowCommand(command);
+    };
+    window.addEventListener("keydown", onKey, true);
+    let lastFocusRefresh = 0;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusRefresh < 5000) return;
+      lastFocusRefresh = now;
+      void refreshGit();
+      if (rootPath) void refreshTree(rootPath);
+    };
+    window.addEventListener("focus", onFocus);
+    let dropListening = true;
+    let unlistenDrop: (() => void) | undefined;
+    void getCurrentWindow()
+      .onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "leave") {
+          dropTarget = null;
+          return;
+        }
+        const point = cssPoint(payload.position);
+        const destination = destinationAt(point.x, point.y) ?? destinationAt(payload.position.x, payload.position.y);
+        if (payload.type === "drop") {
+          takeDrop(payload.paths, destination);
+          return;
+        }
+        dropTarget = destination;
+      })
+      .then((unlisten) => {
+        if (dropListening) unlistenDrop = unlisten;
+        else unlisten();
+      })
+      .catch(() => {
+        unlistenDrop = undefined;
+      });
+    const onWindowError = (event: ErrorEvent) => {
+      event.preventDefault();
+      report(event.message || "Unexpected error", true);
+    };
+    const onRejection = (event: PromiseRejectionEvent) => {
+      event.preventDefault();
+      const reason = event.reason;
+      report(reason instanceof Error ? reason.message : String(reason ?? "Unexpected error"), true);
+    };
+    window.addEventListener("error", onWindowError);
+    window.addEventListener("unhandledrejection", onRejection);
+    const stampTimer = window.setInterval(() => void pollStamps(), 2000);
+    onLspDiagnostics((path, items) => {
+      const known = tabs.find((tab) => pathKey(tab.path) === pathKey(path))?.path ?? path;
+      diagnostics = { ...diagnostics, [pathKey(known)]: { path: known, items } };
+    });
+    void ensureLspEvents();
+    void (async () => {
+      await refreshExtensions();
+      await restoreSession();
+      acceptSessionWrites = true;
+      if (settings.showTerminal) terminalApi?.open();
+      void checkForUpdate(false);
+      try {
+        detachClose = await getCurrentWindow().onCloseRequested(async (event) => {
+          if (prompt || !tabs.some((tab) => tab.content !== tab.savedContent)) return;
+          event.preventDefault();
+          if (await settleDirty("Save changes before quitting?")) {
+            await getCurrentWindow().destroy();
+          }
+        });
+      } catch {
+        detachClose = undefined;
+      }
+    })();
+    return () => {
+      dropListening = false;
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("error", onWindowError);
+      window.removeEventListener("unhandledrejection", onRejection);
+      window.clearInterval(stampTimer);
+      clearTimeout(changeTimer);
+      clearTimeout(autoSaveTimer);
+      detachClose?.();
+      unlistenDrop?.();
+    };
+  });
+</script>
+
+<svelte:window
+  onpointerdown={(event) => {
+    if (!treeMenu) return;
+    const target = event.target;
+    if (target instanceof Node && treeMenuEl?.contains(target)) return;
+    treeMenu = null;
+  }}
+  onkeydown={(event) => {
+    if (event.key === "Escape" && treeMenu) treeMenu = null;
+  }}
+/>
+
+<div class="shell">
+  <MenuBar
+    canEdit={active !== null}
+    canCreate={rootPath !== null}
+    showExplorer={settings.showExplorer}
+    showTerminal={settings.showTerminal}
+    commands={commands.map((command) => ({ id: command.id, title: command.title }))}
+    recentFiles={recentFileItems}
+    recentFolders={recentFolderItems}
+    onNewFile={() => askCreate("file")}
+    onNewFolder={() => askCreate("dir")}
+    onOpenFolder={() => void openFolder()}
+    onOpenFile={() => void openSingleFile()}
+    onOpenRecentFile={(path) => void openRecentFile(path)}
+    onOpenRecentFolder={(path) => void openWorkspace(path)}
+    onSave={() => void saveActive()}
+    onCloseTab={() => {
+      if (activePath) void closeTab(activePath);
+    }}
+    onLocalHistory={() => void openHistory()}
+    onEdit={(action) => void runEdit(action)}
+    onFormat={() => void formatActive()}
+    onToggleExplorer={() => updateSettings({ ...settings, showExplorer: !settings.showExplorer })}
+    onToggleTerminal={() => updateSettings({ ...settings, showTerminal: !settings.showTerminal })}
+    showMinimap={settings.minimap}
+    onFindInFiles={() => (findOpen = true)}
+    onShowChanges={() => void showChanges()}
+    onToggleMinimap={() => updateSettings({ ...settings, minimap: !settings.minimap })}
+    onCommandPalette={openPalette}
+    onNewTerminal={newTerminal}
+    onCloseTerminal={() => terminalApi?.closeActive()}
+    onCommand={(id) => void runCommand(id)}
+    onOpenSettings={() => (settingsOpen = true)}
+    onOpenExtensions={() => void showExtensions()}
+    hints={resolvedBindings}
+    splitOpen={secondaryPath !== null}
+    onSplit={toggleSplit}
+    onOpenKeybindings={() => (keysOpen = true)}
+    markdownPreview={markdownPreview}
+    onToggleMarkdown={() => (markdownPreview = !markdownPreview)}
+    scripts={packageScriptNames}
+    onRunScript={(name) => void runPackageScript(name)}
+    onCheckUpdates={() => void checkForUpdate(true)}
+  />
+
+  <div
+    class="workspace"
+    style:grid-template-columns={settings.showExplorer
+      ? `${settings.sidebarWidth}px 4px minmax(0, 1fr)`
+      : "minmax(0, 1fr)"}
+  >
+    {#if settings.showExplorer}
+      <aside
+        class="sidebar"
+        class:drop-over={pathsEqual(dropTarget, rootPath)}
+        class:tree-dragging={draggingPath !== null}
+        data-explorer={sidebarMode === "files" && rootPath ? "true" : undefined}
+        onpointerdown={startTreePointer}
+        onclickcapture={swallowTreeClick}
+        ondragover={(event) => {
+          const moving = isTreeDrag(event.dataTransfer);
+          if (!moving && !event.dataTransfer?.types.includes("Files")) return;
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = moving ? "move" : "copy";
+          dropTarget = destinationAt(event.clientX, event.clientY);
+        }}
+        ondrop={(event) => {
+          event.preventDefault();
+          const moved = treeDragPath(event.dataTransfer);
+          if (moved) {
+            void moveTreeItems(dragSources(moved), destinationAt(event.clientX, event.clientY));
+            return;
+          }
+          const paths = [...(event.dataTransfer?.files ?? [])]
+            .map((file) => (file as File & { path?: string }).path)
+            .filter((path): path is string => Boolean(path));
+          takeDrop(paths, destinationAt(event.clientX, event.clientY));
+        }}
+        ondragleave={(event) => {
+          const next = event.relatedTarget;
+          if (!(next instanceof Node) || !event.currentTarget.contains(next)) dropTarget = null;
+        }}
+      >
+        <div class="side-modes">
+          <button type="button" aria-pressed={sidebarMode === "files"} onclick={() => (sidebarMode = "files")}><Files size={14} /> Files</button>
+          <button type="button" aria-pressed={sidebarMode === "changes"} onclick={() => (sidebarMode = "changes")}><GitBranch size={14} /> Changes</button>
+          <button type="button" aria-pressed={sidebarMode === "outline"} onclick={() => (sidebarMode = "outline")}><ListTree size={14} /> Outline</button>
+        </div>
+        {#if sidebarMode === "files"}
+          <div class="side-title">
+            {#if rootPath}
+              <button
+                type="button"
+                class="side-name"
+                aria-expanded={!treeCollapsed}
+                title={treeCollapsed ? "Show folder" : "Hide folder"}
+                onclick={() => (treeCollapsed = !treeCollapsed)}
+              >
+                {#if treeCollapsed}
+                  <ChevronRight size={14} />
+                {:else}
+                  <ChevronDown size={14} />
+                {/if}
+                <span>{fileName(rootPath)}</span>
+              </button>
+            {:else}
+              <span class="side-name">Explorer</span>
+            {/if}
+            <span class="side-actions">
+              {#if rootPath}
+                <button type="button" title="Close Folder" onclick={() => void closeFolder()}>
+                  <X size={14} />
+                </button>
+              {/if}
+              <button type="button" title="New File" disabled={!rootPath} onmousedown={(event) => event.preventDefault()} onclick={() => askCreate("file")}>
+                <FilePlus size={14} />
+              </button>
+              <button type="button" title="New Folder" disabled={!rootPath} onmousedown={(event) => event.preventDefault()} onclick={() => askCreate("dir")}>
+                <FolderPlus size={14} />
+              </button>
+            </span>
+          </div>
+        {/if}
+        <div class="tree-scroll">
+          {#if sidebarMode === "changes"}
+            <SourceControl
+              repository={gitReady}
+              folderOpen={rootPath !== null}
+              changes={gitChanges}
+              branch={gitBranch}
+              branches={gitBranchNames}
+              log={gitLogEntries}
+              output={gitOutput}
+              onOpen={(path) => void openFile(path)}
+              onStage={(path) => void stageFile(path)}
+              onUnstage={(path) => void unstageFile(path)}
+              onDiscard={(path) => void discardFile(path)}
+              onCommit={(message) => void commitChanges(message)}
+              onCheckout={(name) => void checkoutBranch(name)}
+              onPush={() => void transferGit("push")}
+              onPull={() => void transferGit("pull")}
+            />
+          {:else if sidebarMode === "outline"}
+            <Outline
+              symbols={outlineSymbols}
+              currentLine={caretLine}
+              onOpen={(line) => {
+                cursorLine = line;
+                if (focusedPath) bump(focusedPath, "line");
+              }}
+            />
+          {:else if rootPath && !treeCollapsed}
+            <FileTree
+              entries={rootEntries}
+              {rootPath}
+              activePath={focusedPath}
+              {selectedPath}
+              selectedPaths={selectedPaths.map((item) => item.path)}
+              revision={treeRevision}
+              gitStatus={gitFiles}
+              creating={creatingEntry}
+              createError={creatingEntry ? nameError : ""}
+              renamingPath={nameRequest?.kind === "rename" ? nameRequest.path ?? null : null}
+              renameError={nameRequest?.kind === "rename" ? nameError : ""}
+              onOpen={(path) => void openFile(path)}
+              onSelectDir={(path) => selectExplorerItem(path, true)}
+              onToggleSelect={toggleExplorerItem}
+              onContext={openTreeMenu}
+              loadChildren={listDir}
+              onCreate={(name) => void submitName(name)}
+              onCancelCreate={() => {
+                nameRequest = null;
+                nameError = "";
+              }}
+              onRename={(name) => void submitTreeName(name)}
+              onCancelRename={() => {
+                nameRequest = null;
+                nameError = "";
+              }}
+              {dropTarget}
+              {draggingPath}
+            />
+          {:else if !rootPath}
+            <p class="hint">Open a folder to browse files.</p>
+          {/if}
+        </div>
+      </aside>
+      <div
+        class="splitter"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize explorer"
+        onpointerdown={startSidebarResize}
+      ></div>
+    {/if}
+
+    <section class="main">
+      <TabBar
+        tabs={tabs.map((tab) => ({
+          path: tab.path,
+          name: tab.name,
+          dirty: tab.content !== tab.savedContent,
+        }))}
+        activePath={focusedPath}
+        onSelect={selectTab}
+        onClose={(path) => void closeTab(path)}
+        onReorder={reorderTabs}
+      />
+      {#snippet editorChrome()}
+        {#if stickyLines.length > 0 || editorCrumbs.length > 0}
+          <div class="editor-meta">
+            {#if stickyLines.length > 0}
+              <div class="sticky-lines">
+                {#each stickyLines as line (line.line)}
+                  <button type="button" onclick={() => jumpToLine(line.line)}>{line.text}</button>
+                {/each}
+              </div>
+            {/if}
+            {#if editorCrumbs.length > 0}
+              <nav class="crumbs" aria-label="Breadcrumbs">
+                {#each editorCrumbs as crumb, index (`${crumb.line}:${crumb.name}:${index}`)}
+                  {#if index > 0}<span class="crumb-sep">›</span>{/if}
+                  <button type="button" onclick={() => jumpToLine(crumb.line)}>{crumb.name}</button>
+                {/each}
+              </nav>
+            {/if}
+          </div>
+        {/if}
+      {/snippet}
+      <div
+        class="editor-wrap"
+        class:split={secondaryTab !== null || markdownHtml !== ""}
+      >
+        {#if primaryTab?.imageUrl}
+          <div class="pane">
+            <div class="image-preview">
+              <img src={primaryTab.imageUrl} alt={primaryTab.name} />
+            </div>
+          </div>
+        {:else if primaryTab}
+          <div class="pane">
+            {#if focusedPane === "primary"}
+              {@render editorChrome()}
+            {/if}
+            <EditorPane
+              path={primaryTab.path}
+              content={primaryTab.content}
+              language={languageExtension(primaryTab.path)}
+              languageId={primaryTab.languageId}
+              serverLanguage={lspLanguage(primaryTab.languageId)}
+              keymap={editorKeymap}
+              blame={focusedPath === primaryTab.path ? blameText : ""}
+              focused={focusedPane === "primary"}
+              syncKey={primaryTab.revision}
+              {cursor}
+              cursorHead={primaryTab.cursor}
+              scrollTop={primaryTab.scrollTop}
+              {cursorLine}
+              fontSize={settings.fontSize}
+              fontFamily={settings.fontFamily}
+              wordWrap={settings.wordWrap}
+              tabSize={effectiveIndent.tabSize}
+              useTabs={effectiveIndent.useTabs}
+              minimap={settings.minimap}
+              readOnly={primaryTab.readOnly}
+              showWhitespace={settings.showWhitespace}
+              showRuler={settings.showRuler}
+              rulerColumn={settings.rulerColumn}
+              theme={activeTheme}
+              diagnostics={fileDiagnostics(primaryTab.path)}
+              onchange={(value) => onEditorChange(primaryTab.path, value)}
+              onCursor={(head, scroll, line, column, first) => onEditorCursor(primaryTab.path, head, scroll, line, column, first)}
+              onReady={(view) => bindView(primaryTab.path, view)}
+              onFocus={() => (focusedPane = "primary")}
+            />
+          </div>
+        {:else}
+          <div class="welcome">
+            <div class="welcome-card">
+              <h2>Quark</h2>
+              <p>{rootPath ? fileName(rootPath) : "Open a folder or file to start editing."}</p>
+              <div class="welcome-actions">
+                <button type="button" class="welcome-open" onclick={() => void openFolder()}><FolderOpen size={14} /> Open Folder</button>
+                <button type="button" class="welcome-open" onclick={() => void openSingleFile()}><File size={14} /> Open File</button>
+              </div>
+              <div class="welcome-columns">
+                <section>
+                  <h3>Recent folders</h3>
+                  {#if recentFolderItems.length === 0}
+                    <p class="welcome-empty">No recent folders</p>
+                  {:else}
+                    <ul>
+                      {#each recentFolderItems as folder (folder.path)}
+                        <li>
+                          <button type="button" onclick={() => void openWorkspace(folder.path)}>
+                            <FolderOpen size={14} />
+                            <span class="welcome-copy">
+                              <span>{folder.label}</span>
+                              <span class="welcome-path">{folder.path}</span>
+                            </span>
+                          </button>
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
+                </section>
+                <section>
+                  <h3>Recent files</h3>
+                  {#if recentFileItems.length === 0}
+                    <p class="welcome-empty">No recent files</p>
+                  {:else}
+                    <ul>
+                      {#each recentFileItems as file (file.path)}
+                        <li>
+                          <button type="button" onclick={() => void openRecentFile(file.path)}>
+                            <File size={14} />
+                            <span class="welcome-copy">
+                              <span>{file.label}</span>
+                              <span class="welcome-path">{file.path}</span>
+                            </span>
+                          </button>
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
+                </section>
+              </div>
+            </div>
+          </div>
+        {/if}
+        {#if secondaryTab?.imageUrl}
+          <div class="pane">
+            <div class="image-preview">
+              <img src={secondaryTab.imageUrl} alt={secondaryTab.name} />
+            </div>
+          </div>
+        {:else if secondaryTab}
+          <div class="pane">
+            {#if focusedPane === "secondary"}
+              {@render editorChrome()}
+            {/if}
+            <EditorPane
+              path={secondaryTab.path}
+              content={secondaryTab.content}
+              language={languageExtension(secondaryTab.path)}
+              languageId={secondaryTab.languageId}
+              serverLanguage={lspLanguage(secondaryTab.languageId)}
+              keymap={editorKeymap}
+              blame={focusedPath === secondaryTab.path ? blameText : ""}
+              focused={focusedPane === "secondary"}
+              syncKey={secondaryTab.revision}
+              {cursor}
+              cursorHead={secondaryTab.cursor}
+              scrollTop={secondaryTab.scrollTop}
+              {cursorLine}
+              fontSize={settings.fontSize}
+              fontFamily={settings.fontFamily}
+              wordWrap={settings.wordWrap}
+              tabSize={effectiveIndent.tabSize}
+              useTabs={effectiveIndent.useTabs}
+              minimap={settings.minimap}
+              readOnly={secondaryTab.readOnly}
+              showWhitespace={settings.showWhitespace}
+              showRuler={settings.showRuler}
+              rulerColumn={settings.rulerColumn}
+              theme={activeTheme}
+              diagnostics={fileDiagnostics(secondaryTab.path)}
+              onchange={(value) => onEditorChange(secondaryTab.path, value)}
+              onCursor={(head, scroll, line, column, first) => onEditorCursor(secondaryTab.path, head, scroll, line, column, first)}
+              onReady={(view) => bindView(secondaryTab.path, view)}
+              onFocus={() => (focusedPane = "secondary")}
+            />
+          </div>
+        {/if}
+        {#if markdownHtml}
+          <article class="markdown-preview" aria-label="Markdown preview">{@html markdownHtml}</article>
+        {/if}
+      </div>
+      {#if settings.showTerminal}
+        <div
+          class="splitter horizontal"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize terminal"
+          onpointerdown={startTerminalResize}
+        ></div>
+      {/if}
+      <div
+        class="terminal-pane"
+        class:collapsed={!settings.showTerminal}
+        style:height={settings.showTerminal ? `${settings.terminalHeight}px` : "0px"}
+      >
+        <TerminalPanel
+          shell={settings.shell}
+          cwd={rootPath}
+          visible={settings.showTerminal}
+          theme={activeTheme}
+          fontFamily={settings.fontFamily}
+          onReady={(api) => (terminalApi = api)}
+          onError={(message) => report(message, true)}
+        />
+      </div>
+    </section>
+  </div>
+
+  <footer class="status">
+    {#if active}
+      <span class="status-item">
+        {#if active.imageUrl}<Image size={14} />{:else}<FileCode size={14} />{/if}
+        {active.imageUrl ? "Image" : active.languageName}
+      </span>
+    {/if}
+    <span class="path">{active?.path ?? rootPath ?? "No folder open"}</span>
+    {#if active && !active.imageUrl}
+      <span class="status-item"><TextCursor size={14} /> Ln {caretLine}, Col {caretColumn}</span>
+      <span class="status-item"><Pilcrow size={14} /> {lineEnding(active.content)}</span>
+      <span class="status-item"><Type size={14} /> UTF-8</span>
+      {#if active.readOnly}<span class="status-item"><Lock size={14} /> Read-only</span>{/if}
+    {/if}
+    <button type="button" class="problems" onclick={() => (problemsOpen = true)}>
+      <CircleAlert size={14} />
+      {#if !active || !serverFamily(active.languageId) || missingServers[serverFamily(active.languageId)!]}
+        No diagnostics
+      {:else}
+        {activeDiagnostics.filter((item) => item.severity === 1).length} errors,
+        {activeDiagnostics.filter((item) => item.severity === 2).length} warnings
+      {/if}
+    </button>
+    {#if rootPath && (hasHtml || livePort)}
+      <button
+        type="button"
+        class="live-button"
+        class:live={livePort !== null}
+        title={livePort ? `Stop the live server on port ${livePort}` : "Start a live server and open it in the browser"}
+        onclick={() => void toggleLive()}
+      >
+        <Radio size={14} />
+        {livePort ? `Port ${livePort}` : "Go Live"}
+      </button>
+    {/if}
+    <span class="status-text" class:error={statusIsError}>{status}</span>
+  </footer>
+  {#if updateBubble && updateOffer && !updateDialog && !updateManual}
+    <UpdateBubble version={updateOffer.latest} onUpdate={startUpdate} onDismiss={dismissUpdate} />
+  {/if}
+</div>
+
+{#if updateDialog && updateOffer}
+  <UpdateDialog version={updateOffer.latest} progress={updateProgress} error={updateError} onClose={closeUpdate} />
+{/if}
+{#if updateManual && updateOffer}
+  <UpdateDialog version={updateOffer.latest} manual error="" onClose={closeUpdate} />
+{/if}
+
+{#if settingsOpen}
+  <SettingsDialog
+    {settings}
+    themes={themeChoices}
+    onChange={updateSettings}
+    onClose={() => (settingsOpen = false)}
+  />
+{/if}
+
+{#if extensionsOpen}
+  <ExtensionsDialog
+    extensions={installed}
+    selectedId={selectedExtension}
+    onSelect={(id) => (selectedExtension = id)}
+    onAdd={() => void addExtension()}
+    onToggle={(id, enabled) => {
+      setExtensionEnabled(id, enabled);
+      void refreshExtensions();
+    }}
+    onReload={() => void refreshExtensions()}
+    onRemove={(id) => void removeExtension(id)}
+    onOpenFolder={(id) => void openExtensionDir(id)}
+    onClose={() => (extensionsOpen = false)}
+  />
+{/if}
+
+{#if keysOpen}
+  <KeybindingsDialog
+    bindings={resolvedBindings}
+    onChange={updateKeybinding}
+    onClose={() => (keysOpen = false)}
+  />
+{/if}
+
+{#if treeMenu}
+  <div
+    class="tree-menu"
+    role="menu"
+    bind:this={treeMenuEl}
+    style:left={`${treeMenu.x}px`}
+    style:top={`${treeMenu.y}px`}
+  >
+    <button type="button" role="menuitem" onclick={() => copyTreePath(treeMenu?.path ?? "")}>Copy Path</button>
+    <button
+      type="button"
+      role="menuitem"
+      onmousedown={(event) => event.preventDefault()}
+      onclick={() => {
+        const path = treeMenu?.path;
+        treeMenu = null;
+        if (path) askRename(path);
+      }}
+    >Rename</button>
+    <button
+      type="button"
+      role="menuitem"
+      onclick={() => {
+        const path = treeMenu?.path;
+        treeMenu = null;
+        if (path) {
+          nameError = "";
+          nameRequest = { kind: "duplicate", path };
+        }
+      }}
+    >Duplicate</button>
+    <button type="button" role="menuitem" onclick={() => treeMenu && void deleteTreePath(treeMenu.path, treeMenu.isDir)}>Delete</button>
+  </div>
+{/if}
+
+{#if findOpen}
+  <FindDialog
+    onSearch={searchWorkspace}
+    onPreview={replacePreview}
+    onReplace={applyReplace}
+    onOpen={(match) => void openAtLine(match)}
+    onClose={() => (findOpen = false)}
+  />
+{/if}
+
+{#if paletteOpen}
+  <CommandPalette
+    items={paletteItems}
+    title={pickerTitle}
+    placeholder={pickerPlaceholder}
+    onQuery={(query) => pickerQuery?.(query)}
+    onRun={(id) => {
+      const item = paletteItems.find((entry) => entry.id === id);
+      paletteOpen = false;
+      pickerQuery = null;
+      if (pickerTitle === "Command Palette") rememberCommand(id);
+      void item?.run();
+    }}
+    onClose={() => {
+      paletteOpen = false;
+      pickerQuery = null;
+    }}
+  />
+{/if}
+
+{#if historyOpen}
+  <HistoryDialog
+    entries={historyEntries}
+    onRestore={(id) => void restoreHistory(id)}
+    onClose={() => (historyOpen = false)}
+  />
+{/if}
+
+{#if nameRequest && (nameRequest.kind === "duplicate" || nameRequest.kind === "symbol")}
+  <NameDialog
+    title={nameRequest.kind === "duplicate" ? "Duplicate" : "Rename Symbol"}
+    initial={nameRequest.kind === "symbol"
+      ? nameRequest.path ?? ""
+      : nameRequest.path
+        ? fileName(nameRequest.path)
+        : ""}
+    error={nameError}
+    onSubmit={(name) => void submitTreeName(name)}
+    onCancel={() => (nameRequest = null)}
+  />
+{/if}
+
+{#if diffView}
+  <DiffView name={diffView.name} before={diffView.before} after={diffView.after} onClose={() => (diffView = null)} />
+{/if}
+
+{#if problemsOpen}
+  <ProblemsDialog
+    items={problemItems}
+    onOpen={(path, line) => {
+      problemsOpen = false;
+      void openAtLine({ path, line, preview: "" });
+    }}
+    onClose={() => (problemsOpen = false)}
+  />
+{/if}
+
+{#if reloadRequest}
+  <ReloadDialog
+    name={reloadRequest.name}
+    onChoose={(choice) => {
+      const current = reloadRequest;
+      reloadRequest = null;
+      current?.resolve(choice);
+    }}
+  />
+{/if}
+
+{#if prompt}
+  <PromptDialog title="Unsaved changes" message={prompt.message} onChoose={chooseSave} />
+{/if}

@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-update-commands"
+description = "Allows Quark to check GitHub for a newer release and install it."
+commands.allow = ["update_check", "update_install"]
