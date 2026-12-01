@@ -309,21 +309,143 @@ fn git_log(state: State<AppState>) -> Result<Vec<git::GitLogEntry>, String> {
 }
 
 #[tauri::command]
-fn git_push(state: State<AppState>) -> Result<String, String> {
+fn git_push(
+    state: State<AppState>,
+    username: Option<String>,
+    secret: Option<String>,
+    remember: Option<bool>,
+) -> Result<String, String> {
     let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
-    git::push(&workspace)
+    git::push(&workspace, git_login(username, secret, remember))
 }
 
 #[tauri::command]
-fn git_pull(state: State<AppState>) -> Result<String, String> {
+fn git_pull(
+    state: State<AppState>,
+    username: Option<String>,
+    secret: Option<String>,
+    remember: Option<bool>,
+) -> Result<String, String> {
+    let result = {
+        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        git::pull(&workspace, git_login(username, secret, remember))
+    };
+    changed(&state, result)
+}
+
+#[tauri::command]
+fn git_create_branch(state: State<AppState>, name: String) -> Result<(), String> {
+    let result = {
+        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        git::create_branch(&workspace, &name)
+    };
+    changed(&state, result)
+}
+
+#[tauri::command]
+fn git_delete_branch(state: State<AppState>, name: String) -> Result<(), String> {
     let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
-    git::pull(&workspace)
+    git::delete_branch(&workspace, &name)
+}
+
+#[tauri::command]
+fn git_publish(
+    state: State<AppState>,
+    username: Option<String>,
+    secret: Option<String>,
+    remember: Option<bool>,
+) -> Result<String, String> {
+    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    git::publish(&workspace, git_login(username, secret, remember))
+}
+
+#[tauri::command]
+fn git_abort_merge(state: State<AppState>) -> Result<(), String> {
+    let result = {
+        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        git::abort_merge(&workspace)
+    };
+    changed(&state, result)
 }
 
 #[tauri::command]
 fn git_head_file(state: State<AppState>, path: String) -> Result<String, String> {
     let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
     git::file_at_head(&workspace, Path::new(&path))
+}
+
+#[tauri::command]
+fn git_index_file(state: State<AppState>, path: String) -> Result<String, String> {
+    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    git::file_at_index(&workspace, Path::new(&path))
+}
+
+#[tauri::command]
+fn git_merge(state: State<AppState>, name: String) -> Result<String, String> {
+    let result = {
+        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        git::merge(&workspace, &name)
+    };
+    touch_live(&state);
+    result
+}
+
+#[tauri::command]
+fn git_take_side(state: State<AppState>, path: String, side: String) -> Result<(), String> {
+    let result = {
+        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        git::take_side(&workspace, Path::new(&path), &side)
+    };
+    touch_live(&state);
+    result
+}
+
+#[tauri::command]
+fn git_fetch(
+    state: State<AppState>,
+    username: Option<String>,
+    secret: Option<String>,
+    remember: Option<bool>,
+) -> Result<String, String> {
+    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    git::fetch(&workspace, git_login(username, secret, remember))
+}
+
+fn git_login(username: Option<String>, secret: Option<String>, remember: Option<bool>) -> Option<git::GitLogin> {
+    match (username, secret) {
+        (Some(username), Some(secret)) if !username.trim().is_empty() && !secret.is_empty() => Some(git::GitLogin {
+            username,
+            secret,
+            remember: remember.unwrap_or(true),
+        }),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+fn git_stash(state: State<AppState>) -> Result<String, String> {
+    let result = {
+        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        git::stash(&workspace)
+    };
+    touch_live(&state);
+    result
+}
+
+#[tauri::command]
+fn git_stash_list(state: State<AppState>) -> Result<Vec<git::GitStash>, String> {
+    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    git::stash_list(&workspace)
+}
+
+#[tauri::command]
+fn git_stash_pop(state: State<AppState>, name: String) -> Result<String, String> {
+    let result = {
+        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        git::stash_pop(&workspace, &name)
+    };
+    touch_live(&state);
+    result
 }
 
 #[tauri::command]
@@ -647,7 +769,18 @@ pub fn run() {
             git_log,
             git_push,
             git_pull,
+            git_create_branch,
+            git_delete_branch,
+            git_publish,
+            git_abort_merge,
             git_head_file,
+            git_index_file,
+            git_merge,
+            git_take_side,
+            git_fetch,
+            git_stash,
+            git_stash_list,
+            git_stash_pop,
             replace_preview,
             replace_apply,
             parse_editorconfig,

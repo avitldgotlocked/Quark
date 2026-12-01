@@ -127,7 +127,7 @@ export function fileStamp(path: string): Promise<FileStamp> {
   return invoke("file_stamp", { path });
 }
 
-export type GitStatus = "modified" | "added" | "untracked";
+export type GitStatus = "modified" | "added" | "untracked" | "conflict";
 
 export type GitChange = { path: string; status: GitStatus; staged: boolean; unstaged: boolean };
 
@@ -161,7 +161,14 @@ export function gitBlame(path: string, line: number): Promise<BlameLine> {
   return invoke("git_blame", { path, line });
 }
 
-export type GitBranches = { current: string; names: string[] };
+export type GitBranches = {
+  current: string;
+  names: string[];
+  ahead: number;
+  behind: number;
+  upstream: boolean;
+  merging: boolean;
+};
 
 export type GitLogEntry = { hash: string; summary: string; author: string };
 
@@ -177,16 +184,72 @@ export function gitLog(): Promise<GitLogEntry[]> {
   return invoke("git_log");
 }
 
-export function gitPush(): Promise<string> {
-  return invoke("git_push");
+export type GitLogin = { username: string; secret: string; remember: boolean };
+
+function gitLoginArgs(login?: GitLogin) {
+  return {
+    username: login?.username ?? null,
+    secret: login?.secret ?? null,
+    remember: login?.remember ?? null,
+  };
 }
 
-export function gitPull(): Promise<string> {
-  return invoke("git_pull");
+export function gitPush(login?: GitLogin): Promise<string> {
+  return invoke("git_push", gitLoginArgs(login));
+}
+
+export function gitPull(login?: GitLogin): Promise<string> {
+  return invoke("git_pull", gitLoginArgs(login));
+}
+
+export function gitCreateBranch(name: string): Promise<void> {
+  return invoke("git_create_branch", { name });
+}
+
+export function gitDeleteBranch(name: string): Promise<void> {
+  return invoke("git_delete_branch", { name });
+}
+
+export function gitPublish(login?: GitLogin): Promise<string> {
+  return invoke("git_publish", gitLoginArgs(login));
+}
+
+export function gitAbortMerge(): Promise<void> {
+  return invoke("git_abort_merge");
 }
 
 export function gitHeadFile(path: string): Promise<string> {
   return invoke("git_head_file", { path });
+}
+
+export function gitIndexFile(path: string): Promise<string> {
+  return invoke("git_index_file", { path });
+}
+
+export function gitMerge(name: string): Promise<string> {
+  return invoke("git_merge", { name });
+}
+
+export function gitTakeSide(path: string, side: "ours" | "theirs"): Promise<void> {
+  return invoke("git_take_side", { path, side });
+}
+
+export function gitFetch(login?: GitLogin): Promise<string> {
+  return invoke("git_fetch", gitLoginArgs(login));
+}
+
+export type GitStash = { id: string; summary: string };
+
+export function gitStash(): Promise<string> {
+  return invoke("git_stash");
+}
+
+export function gitStashList(): Promise<GitStash[]> {
+  return invoke("git_stash_list");
+}
+
+export function gitStashPop(name: string): Promise<string> {
+  return invoke("git_stash_pop", { name });
 }
 
 export type ReplaceMatch = { path: string; line: number; preview: string };

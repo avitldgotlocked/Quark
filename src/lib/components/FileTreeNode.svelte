@@ -185,7 +185,7 @@
           <Folder size={15} />
         {/if}
       </span>
-      <span class="label" class:git-modified={gitClass(entry.path) === "modified"} class:git-added={gitClass(entry.path) === "added"} class:git-untracked={gitClass(entry.path) === "untracked"}>{entry.name}</span>
+      <span class="label" class:git-modified={gitClass(entry.path) === "modified"} class:git-added={gitClass(entry.path) === "added"} class:git-untracked={gitClass(entry.path) === "untracked"} class:git-conflict={gitClass(entry.path) === "conflict"}>{entry.name}</span>
     </button>
   {:else}
     <button
@@ -201,7 +201,7 @@
     >
       <span class="twist"></span>
       <span class="icon"><FileTypeIcon name={entry.name} /></span>
-      <span class="label" class:git-modified={gitClass(entry.path) === "modified"} class:git-added={gitClass(entry.path) === "added"} class:git-untracked={gitClass(entry.path) === "untracked"}>{entry.name}</span>
+      <span class="label" class:git-modified={gitClass(entry.path) === "modified"} class:git-added={gitClass(entry.path) === "added"} class:git-untracked={gitClass(entry.path) === "untracked"} class:git-conflict={gitClass(entry.path) === "conflict"}>{entry.name}</span>
     </button>
   {/if}
   {#if entry.isDir && open}

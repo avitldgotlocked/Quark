@@ -1,4 +1,5 @@
 use crate::workspace::{resolve_in_workspace, Workspace};
+use base64::Engine;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,6 +12,7 @@ pub enum GitFileStatus {
     Modified,
     Added,
     Untracked,
+    Conflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,10 +165,15 @@ pub fn discard(workspace: &Workspace, path: &Path) -> Result<(), String> {
 }
 
 pub fn commit(workspace: &Workspace, message: &str) -> Result<(), String> {
-    if message.trim().is_empty() {
-        return Err("commit message is empty".to_string());
-    }
-    let output = git_output(workspace, &["commit", "-m", message])?;
+    let message = message.trim();
+    let output = if message.is_empty() {
+        if !merging(workspace)? {
+            return Err("commit message is empty".to_string());
+        }
+        git_output(workspace, &["commit", "--no-edit"])?
+    } else {
+        git_output(workspace, &["commit", "-m", message])?
+    };
     if output.status.success() {
         return Ok(());
     }
@@ -271,6 +278,10 @@ fn git_output(workspace: &Workspace, args: &[&str]) -> Result<std::process::Outp
 pub struct GitBranches {
     pub current: String,
     pub names: Vec<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub upstream: bool,
+    pub merging: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -301,10 +312,80 @@ pub fn branches(workspace: &Workspace) -> Result<GitBranches, String> {
         .filter(|name| !name.is_empty())
         .map(str::to_string)
         .collect();
+    let (upstream, ahead, behind) = tracking(workspace);
     Ok(GitBranches {
         current: current.trim().to_string(),
         names,
+        ahead,
+        behind,
+        upstream,
+        merging: merging(workspace)?,
     })
+}
+
+pub fn create_branch(workspace: &Workspace, name: &str) -> Result<(), String> {
+    if !allowed_branch(name) {
+        return Err("branch name is not allowed".to_string());
+    }
+    let output = git_output(workspace, &["checkout", "-b", name])?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+pub fn delete_branch(workspace: &Workspace, name: &str) -> Result<(), String> {
+    if !allowed_branch(name) {
+        return Err("branch name is not allowed".to_string());
+    }
+    let current = git_text(workspace, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if current.trim() == name {
+        return Err("The current branch cannot be deleted.".to_string());
+    }
+    let output = git_output(workspace, &["branch", "-d", name])?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+pub fn publish(workspace: &Workspace, login: Option<GitLogin>) -> Result<String, String> {
+    let text = transfer(workspace, &["push", "-u", "origin", "HEAD"], login)?;
+    Ok(if text.is_empty() { "published".to_string() } else { text })
+}
+
+pub fn abort_merge(workspace: &Workspace) -> Result<(), String> {
+    let output = git_output(workspace, &["merge", "--abort"])?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+fn merging(workspace: &Workspace) -> Result<bool, String> {
+    let output = git_output(workspace, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])?;
+    Ok(output.status.success())
+}
+
+fn tracking(workspace: &Workspace) -> (bool, u32, u32) {
+    if git_text(
+        workspace,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+    )
+    .is_err()
+    {
+        return (false, 0, 0);
+    }
+    let Ok(text) = git_text(workspace, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) else {
+        return (true, 0, 0);
+    };
+    let mut parts = text.split_whitespace();
+    let ahead = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    let behind = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    (true, ahead, behind)
 }
 
 pub fn checkout(workspace: &Workspace, name: &str) -> Result<(), String> {
@@ -315,7 +396,7 @@ pub fn checkout(workspace: &Workspace, name: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(command_text(&output))
+        Err(command_error(&output))
     }
 }
 
@@ -339,21 +420,38 @@ pub fn log(workspace: &Workspace) -> Result<Vec<GitLogEntry>, String> {
     Ok(entries)
 }
 
-pub fn push(workspace: &Workspace) -> Result<String, String> {
-    transfer(workspace, "push")
+pub struct GitLogin {
+    pub username: String,
+    pub secret: String,
+    pub remember: bool,
 }
 
-pub fn pull(workspace: &Workspace) -> Result<String, String> {
-    transfer(workspace, "pull")
+pub fn push(workspace: &Workspace, login: Option<GitLogin>) -> Result<String, String> {
+    transfer(workspace, &["push"], login)
+}
+
+pub fn pull(workspace: &Workspace, login: Option<GitLogin>) -> Result<String, String> {
+    transfer(workspace, &["pull"], login)
 }
 
 pub fn file_at_head(workspace: &Workspace, path: &Path) -> Result<String, String> {
+    show_object(workspace, path, "HEAD:")
+}
+
+pub fn file_at_index(workspace: &Workspace, path: &Path) -> Result<String, String> {
+    show_object(workspace, path, ":")
+}
+
+fn show_object(workspace: &Workspace, path: &Path, prefix: &str) -> Result<String, String> {
     let root = workspace
         .root_path()
         .ok_or_else(|| "No workspace open".to_string())?;
     let resolved = resolve_in_workspace(&root, path)?;
     let relative = resolved.strip_prefix(&root).unwrap_or(resolved.as_path());
-    let spec = format!("HEAD:{}", relative.to_string_lossy().replace('\\', "/"));
+    let spec = format!(
+        "{prefix}{}",
+        relative.to_string_lossy().replace('\\', "/")
+    );
     let output = git_output(workspace, &["show", spec.as_str()])?;
     if !output.status.success() {
         return Ok(String::new());
@@ -361,14 +459,239 @@ pub fn file_at_head(workspace: &Workspace, path: &Path) -> Result<String, String
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn transfer(workspace: &Workspace, action: &str) -> Result<String, String> {
-    let output = git_output(workspace, &[action])?;
+pub fn merge(workspace: &Workspace, name: &str) -> Result<String, String> {
+    if !allowed_branch(name) {
+        return Err("branch name is not allowed".to_string());
+    }
+    let current = git_text(workspace, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if current.trim() == name {
+        return Err("The current branch cannot be merged into itself.".to_string());
+    }
+    let output = git_output(workspace, &["merge", name])?;
     let text = command_text(&output);
     if output.status.success() {
-        Ok(if text.is_empty() { format!("{action} finished") } else { text })
+        Ok(if text.is_empty() { format!("Merged {name}") } else { text })
     } else {
-        Err(text)
+        Err(command_error(&output))
     }
+}
+
+pub fn take_side(workspace: &Workspace, path: &Path, side: &str) -> Result<(), String> {
+    let source = match side {
+        "ours" | "theirs" => side,
+        _ => return Err("side is not allowed".to_string()),
+    };
+    git_path(
+        workspace,
+        path,
+        &["restore", "--source", source, "--worktree", "--staged", "--"],
+    )
+}
+
+pub fn fetch(workspace: &Workspace, login: Option<GitLogin>) -> Result<String, String> {
+    transfer(workspace, &["fetch"], login)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStash {
+    pub id: String,
+    pub summary: String,
+}
+
+pub fn stash(workspace: &Workspace) -> Result<String, String> {
+    let output = git_output(workspace, &["stash", "push", "--include-untracked"])?;
+    let text = command_text(&output);
+    if output.status.success() {
+        Ok(if text.is_empty() { "Stashed".to_string() } else { text })
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+pub fn stash_list(workspace: &Workspace) -> Result<Vec<GitStash>, String> {
+    let text = git_text(workspace, &["stash", "list", "--pretty=format:%gd%x09%s"])?;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(2, '\t');
+        let Some(id) = parts.next().map(str::trim) else { continue };
+        if !allowed_stash(id) {
+            continue;
+        }
+        let summary = parts.next().unwrap_or("").trim();
+        entries.push(GitStash {
+            id: id.to_string(),
+            summary: if summary.is_empty() { id.to_string() } else { summary.to_string() },
+        });
+    }
+    Ok(entries)
+}
+
+pub fn stash_pop(workspace: &Workspace, name: &str) -> Result<String, String> {
+    if !allowed_stash(name) {
+        return Err("stash name is not allowed".to_string());
+    }
+    let output = git_output(workspace, &["stash", "pop", name])?;
+    let text = command_text(&output);
+    if output.status.success() {
+        Ok(if text.is_empty() { "Restored stash".to_string() } else { text })
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+pub fn allowed_stash(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("stash@{") else {
+        return false;
+    };
+    let Some(index) = rest.strip_suffix('}') else {
+        return false;
+    };
+    !index.is_empty() && index.chars().all(|char| char.is_ascii_digit())
+}
+
+fn transfer(workspace: &Workspace, args: &[&str], login: Option<GitLogin>) -> Result<String, String> {
+    let output = network(workspace, args, login.as_ref())?;
+    let text = command_text(&output);
+    if output.status.success() {
+        if let Some(login) = login.as_ref().filter(|login| login.remember) {
+            let _ = store_login(workspace, login);
+        }
+        Ok(text)
+    } else {
+        let message = if text.is_empty() { "git failed".to_string() } else { text };
+        if auth_failure(&message) {
+            let _ = forget_login(workspace);
+        }
+        Err(message)
+    }
+}
+
+fn network(workspace: &Workspace, args: &[&str], login: Option<&GitLogin>) -> Result<std::process::Output, String> {
+    let mut command = git_command_in(workspace)?;
+    command.env("GCM_INTERACTIVE", "never");
+    if let Some(login) = login {
+        apply_basic_auth(&mut command, workspace, login)?;
+    }
+    command.args(args).output().map_err(|err| err.to_string())
+}
+
+fn apply_basic_auth(command: &mut Command, workspace: &Workspace, login: &GitLogin) -> Result<(), String> {
+    let username = login.username.trim();
+    if username.is_empty() || login.secret.is_empty() {
+        return Err("Enter a username and a password or token.".to_string());
+    }
+    if username.contains(['\n', '\r']) || login.secret.contains(['\n', '\r']) {
+        return Err("The username or password is not allowed.".to_string());
+    }
+    if origin_host(workspace)?.is_none() {
+        return Err("This remote uses SSH. A password cannot sign in to it. Use an HTTPS remote, or set up an SSH key.".to_string());
+    }
+    command.arg("-c").arg("credential.helper=");
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{}", login.secret));
+    let header = format!("Authorization: Basic {token}");
+    command
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "credential.helper")
+        .env("GIT_CONFIG_VALUE_0", "")
+        .env("GIT_CONFIG_KEY_1", "http.extraHeader")
+        .env("GIT_CONFIG_VALUE_1", header);
+    Ok(())
+}
+
+fn store_login(workspace: &Workspace, login: &GitLogin) -> Result<(), String> {
+    let Some((protocol, host)) = origin_host(workspace)? else {
+        return Ok(());
+    };
+    let username = login.username.trim();
+    credential_action(
+        workspace,
+        "approve",
+        &format!("protocol={protocol}\nhost={host}\nusername={username}\npassword={}\n\n", login.secret),
+    )
+}
+
+fn forget_login(workspace: &Workspace) -> Result<(), String> {
+    let Some((protocol, host)) = origin_host(workspace)? else {
+        return Ok(());
+    };
+    credential_action(workspace, "reject", &format!("protocol={protocol}\nhost={host}\n\n"))
+}
+
+fn origin_host(workspace: &Workspace) -> Result<Option<(String, String)>, String> {
+    let url = git_text(workspace, &["remote", "get-url", "origin"])?;
+    Ok(https_remote(url.trim()).map(|(protocol, host)| (protocol.to_string(), host.to_string())))
+}
+
+fn credential_action(workspace: &Workspace, action: &str, body: &str) -> Result<(), String> {
+    let mut child = git_command_in(workspace)?
+        .stdin(Stdio::piped())
+        .args(["credential", action])
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(body.as_bytes());
+    }
+    let _ = child.wait();
+    Ok(())
+}
+
+fn auth_failure(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "authentication failed",
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "invalid username or token",
+        "invalid username or password",
+        "password authentication was removed",
+        "authentication required",
+        "user cancelled dialog",
+        "interactivity has been disabled",
+        "failed to execute prompt script",
+        "authorization failed",
+        "bad credentials",
+        "http basic: access denied",
+        "returned error: 401",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+fn https_remote(url: &str) -> Option<(&str, &str)> {
+    let (protocol, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return None;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split('@').next_back().unwrap_or("").split(':').next().unwrap_or("");
+    if host.is_empty() {
+        None
+    } else {
+        Some((protocol, host))
+    }
+}
+
+fn git_command_in(workspace: &Workspace) -> Result<Command, String> {
+    let root = workspace
+        .root_path()
+        .ok_or_else(|| "No workspace open".to_string())?;
+    if !root.join(".git").exists() {
+        return Err("not a git repository".to_string());
+    }
+    let git = find_git().ok_or_else(|| "git was not found".to_string())?;
+    let mut command = git_command(&git);
+    command
+        .current_dir(&root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
 }
 
 fn git_text(workspace: &Workspace, args: &[&str]) -> Result<String, String> {
@@ -376,7 +699,7 @@ fn git_text(workspace: &Workspace, args: &[&str]) -> Result<String, String> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        Err(command_text(&output))
+        Err(command_error(&output))
     }
 }
 
@@ -387,25 +710,45 @@ fn command_text(output: &std::process::Output) -> String {
         format!("{stdout}\n{stderr}")
     } else if !stderr.is_empty() {
         stderr
-    } else if !stdout.is_empty() {
-        stdout
     } else {
-        "git failed".to_string()
+        stdout
     }
 }
 
 fn command_error(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if stderr.is_empty() {
+    let text = command_text(output);
+    if text.is_empty() {
         "git failed".to_string()
     } else {
-        stderr
+        text
     }
+}
+
+fn unmerged(status: &str) -> bool {
+    let bytes = status.as_bytes();
+    let Some(left) = bytes.first().copied() else {
+        return false;
+    };
+    let Some(right) = bytes.get(1).copied() else {
+        return false;
+    };
+    matches!(
+        (left, right),
+        (b'U', b'U')
+            | (b'A', b'A')
+            | (b'A', b'U')
+            | (b'U', b'A')
+            | (b'D', b'U')
+            | (b'U', b'D')
+            | (b'D', b'D')
+    )
 }
 
 fn classify(status: &str) -> Option<GitFileStatus> {
     if status == "??" {
         Some(GitFileStatus::Untracked)
+    } else if unmerged(status) {
+        Some(GitFileStatus::Conflict)
     } else if status.contains('A') {
         Some(GitFileStatus::Added)
     } else if status.starts_with('R')

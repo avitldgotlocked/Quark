@@ -357,6 +357,10 @@ span.side-name {
   color: var(--git-untracked);
 }
 
+.tree-item .label.git-conflict {
+  color: var(--error);
+}
+
 .tree-item .label {
   overflow: hidden;
   text-overflow: ellipsis;

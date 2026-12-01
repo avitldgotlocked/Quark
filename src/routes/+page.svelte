@@ -36,14 +36,25 @@
     gitAdd,
     gitBlame,
     gitBranches,
+    gitAbortMerge,
     gitCheckout,
     gitCommit,
+    gitCreateBranch,
+    gitDeleteBranch,
     gitDiscard,
+    gitFetch,
     gitHeadFile,
+    gitIndexFile,
     gitLog,
+    gitMerge,
+    gitPublish,
     gitPull,
     gitPush,
+    gitStash,
+    gitStashList,
+    gitStashPop,
     gitStatus,
+    gitTakeSide,
     gitUnstage,
     historyList,
     historyRead,
@@ -79,7 +90,9 @@
     type DirEntry,
     type EditorConfig,
     type GitChange,
+    type GitLogin,
     type GitLogEntry,
+    type GitStash,
     type GitStatus,
     type TextMatchOptions,
     type UpdateOffer,
@@ -89,6 +102,7 @@
     type SearchMatch,
   } from "$lib/api";
   import CommandPalette from "$lib/components/CommandPalette.svelte";
+  import CredentialDialog from "$lib/components/CredentialDialog.svelte";
   import DiffView from "$lib/components/DiffView.svelte";
   import KeybindingsDialog from "$lib/components/KeybindingsDialog.svelte";
   import Outline from "$lib/components/Outline.svelte";
@@ -171,7 +185,7 @@
 
   type SaveChoice = "save" | "discard" | "cancel";
   type PaletteItem = { id: string; title: string; recent?: boolean; run: () => void | Promise<void> };
-  type DiffSides = { name: string; before: string; after: string };
+  type DiffSides = { name: string; before: string; after: string; beforeLabel: string; afterLabel: string };
 
   const READ_ONLY_BYTES = 1_000_000;
   const recentCommandIds: string[] = [];
@@ -205,7 +219,7 @@
   let pickerPlaceholder = $state("Type a command");
   let pickerQuery = $state<((query: string) => void) | null>(null);
   let historyOpen = $state(false);
-  let nameRequest = $state<null | { kind: "file" | "dir" | "rename" | "duplicate" | "symbol"; path?: string }>(null);
+  let nameRequest = $state<null | { kind: "file" | "dir" | "rename" | "duplicate" | "symbol" | "branch"; path?: string }>(null);
   let creatingEntry = $derived(
     nameRequest && (nameRequest.kind === "file" || nameRequest.kind === "dir") && (nameRequest.path ?? rootPath)
       ? { parent: (nameRequest.path ?? rootPath) as string, kind: nameRequest.kind }
@@ -256,8 +270,17 @@
   let gitReady = $state(false);
   let gitBranch = $state("");
   let gitBranchNames = $state<string[]>([]);
+  let gitAhead = $state(0);
+  let gitBehind = $state(0);
+  let gitUpstream = $state(false);
+  let gitMerging = $state(false);
   let gitLogEntries = $state<GitLogEntry[]>([]);
+  let gitStashes = $state<GitStash[]>([]);
   let gitOutput = $state("");
+  let gitNotice = $state("");
+  let gitRejected = $state(false);
+  let gitLogin = $state<null | { error: string; username: string; remember: boolean; resolve: (login: GitLogin | null) => void }>(null);
+  const noUpstreamNotice = "This branch has no upstream.";
   let autoSaveTimer: ReturnType<typeof setTimeout> | undefined;
   let reloadRequest = $state<null | { path: string; name: string; resolve: (choice: "reload" | "keep") => void }>(null);
   const stamps = new Map<string, number>();
@@ -603,8 +626,15 @@
     gitReady = false;
     gitBranch = "";
     gitBranchNames = [];
+    gitAhead = 0;
+    gitBehind = 0;
+    gitUpstream = false;
+    gitMerging = false;
     gitLogEntries = [];
+    gitStashes = [];
     gitOutput = "";
+    gitNotice = "";
+    gitRejected = false;
     livePort = null;
     hasHtml = false;
     void liveStop().catch(() => undefined);
@@ -1158,7 +1188,12 @@
       gitReady = false;
       gitBranch = "";
       gitBranchNames = [];
+      gitAhead = 0;
+      gitBehind = 0;
+      gitUpstream = false;
+      gitMerging = false;
       gitLogEntries = [];
+      gitStashes = [];
       return;
     }
     try {
@@ -1176,33 +1211,230 @@
       gitReady = true;
       gitBranch = info.current;
       gitBranchNames = info.names;
+      gitAhead = info.ahead;
+      gitBehind = info.behind;
+      gitUpstream = info.upstream;
+      gitMerging = info.merging;
       gitLogEntries = await gitLog();
     } catch {
       gitReady = false;
       gitBranch = "";
       gitBranchNames = [];
+      gitAhead = 0;
+      gitBehind = 0;
+      gitUpstream = false;
+      gitMerging = false;
       gitLogEntries = [];
+    }
+    if (!gitReady) {
+      gitStashes = [];
+      return;
+    }
+    try {
+      gitStashes = await gitStashList();
+    } catch {
+      gitStashes = [];
+    }
+  }
+
+  function clearGitNotice() {
+    gitNotice = "";
+    gitRejected = false;
+  }
+
+  function pushWasRejected(text: string) {
+    return /rejected|non-fast-forward|fetch first|not a fast-forward/i.test(text);
+  }
+
+  function gitNeedsLogin(text: string) {
+    return /authentication failed|could not read username|could not read password|terminal prompts disabled|invalid username or token|invalid username or password|password authentication was removed|authentication required|user cancelled dialog|interactivity has been disabled|failed to execute prompt script|authorization failed|bad credentials|http basic: access denied|returned error: 401/i.test(text);
+  }
+
+  function gitRejectedLogin(text: string) {
+    return /authentication failed|invalid username or token|invalid username or password|bad credentials|http basic: access denied|returned error: 401/i.test(text);
+  }
+
+  function gitSuccess(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed || trimmed === "git failed" || trimmed.endsWith(" finished")) return "";
+    return trimmed;
+  }
+
+  function askGitLogin(error: string, username = "", remember = true) {
+    return new Promise<GitLogin | null>((resolve) => {
+      gitLogin = { error, username, remember, resolve };
+    });
+  }
+
+  function finishGitLogin(login: GitLogin | null) {
+    const pending = gitLogin;
+    gitLogin = null;
+    pending?.resolve(login);
+  }
+
+  async function withGitLogin(run: (login?: GitLogin) => Promise<string>) {
+    let login: GitLogin | undefined;
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await run(login);
+      } catch (error) {
+        const text = errorMessage(error);
+        if (!gitNeedsLogin(text)) throw error;
+        attempt += 1;
+        const message = attempt > 1 || gitRejectedLogin(text)
+          ? "That username or password was not accepted. Enter the correct one to update the saved login."
+          : "";
+        const next = await askGitLogin(message, login?.username ?? "", login?.remember ?? true);
+        if (!next) throw error;
+        login = next;
+      }
+    }
+  }
+
+  async function refreshWorktree() {
+    await refreshGit();
+    if (rootPath) await refreshTree(rootPath);
+    for (const tab of [...tabs]) {
+      try {
+        if (tab.imageUrl) {
+          const modified = (await fileStamp(tab.path)).modifiedMs;
+          const previous = stamps.get(tab.path);
+          if (previous !== undefined && previous !== modified) await reloadTab(tab.path);
+          continue;
+        }
+        const text = await readFile(tab.path);
+        if (text === tab.savedContent) {
+          await rememberStamp(tab.path);
+          continue;
+        }
+        if (tab.content !== tab.savedContent) continue;
+        await reloadTab(tab.path);
+      } catch {
+        continue;
+      }
     }
   }
 
   async function checkoutBranch(name: string) {
     try {
       await gitCheckout(name);
-      await refreshGit();
+      clearGitNotice();
+      gitOutput = "";
+      await refreshWorktree();
       report(`Checked out ${name}`, false);
     } catch (error) {
-      report(errorMessage(error), true);
+      gitOutput = errorMessage(error);
+      report(gitOutput, true);
     }
   }
 
   async function transferGit(action: "push" | "pull") {
+    if (!gitUpstream) {
+      gitOutput = "";
+      gitRejected = false;
+      gitNotice = action === "pull" ? "There is nothing to pull. This branch has no upstream." : noUpstreamNotice;
+      return;
+    }
     try {
-      gitOutput = action === "push" ? await gitPush() : await gitPull();
-      await refreshGit();
+      gitOutput = gitSuccess(await withGitLogin((login) => (action === "push" ? gitPush(login) : gitPull(login))));
+      clearGitNotice();
+      if (action === "pull") await refreshWorktree();
+      else await refreshGit();
       report(action === "push" ? "Pushed" : "Pulled", false);
     } catch (error) {
+      const text = errorMessage(error);
+      gitOutput = text;
+      if (action === "push" && pushWasRejected(text)) {
+        gitNotice = "The remote has commits that are not on this branch. Pull, then push.";
+        gitRejected = true;
+      } else {
+        clearGitNotice();
+      }
+      report(text, true);
+      if (action === "pull") await refreshWorktree();
+    }
+  }
+
+  async function syncGit() {
+    if (!gitUpstream) {
+      gitOutput = "";
+      gitRejected = false;
+      gitNotice = noUpstreamNotice;
+      return;
+    }
+    try {
+      gitOutput = gitSuccess(await withGitLogin((login) => gitPull(login)));
+      clearGitNotice();
+      await refreshWorktree();
+    } catch (error) {
+      const text = errorMessage(error);
+      gitOutput = text;
+      clearGitNotice();
+      report(text, true);
+      await refreshWorktree();
+      return;
+    }
+    if (gitMerging) return;
+    try {
+      gitOutput = gitSuccess(await withGitLogin((login) => gitPush(login)));
+      await refreshGit();
+      report("Synced", false);
+    } catch (error) {
+      const text = errorMessage(error);
+      gitOutput = text;
+      if (pushWasRejected(text)) {
+        gitNotice = "The remote has commits that are not on this branch. Pull, then push.";
+        gitRejected = true;
+      }
+      report(text, true);
+    }
+  }
+
+  async function publishBranch() {
+    try {
+      gitOutput = gitSuccess(await withGitLogin((login) => gitPublish(login)));
+      clearGitNotice();
+      await refreshGit();
+      report("Published", false);
+    } catch (error) {
+      const text = errorMessage(error);
+      gitOutput = text;
+      if (pushWasRejected(text)) {
+        gitNotice = "The remote has commits that are not on this branch. Pull, then push.";
+        gitRejected = true;
+      } else {
+        gitNotice = text;
+        gitRejected = false;
+      }
+      report(text, true);
+    }
+  }
+
+  async function deleteBranch(name: string) {
+    if (!name || name === gitBranch) return;
+    if (!(await confirmChoice(`Delete branch ${name}?`))) return;
+    try {
+      await gitDeleteBranch(name);
+      gitOutput = "";
+      clearGitNotice();
+      await refreshGit();
+    } catch (error) {
       gitOutput = errorMessage(error);
-      report(errorMessage(error), true);
+      report(gitOutput, true);
+    }
+  }
+
+  async function abortMerge() {
+    try {
+      await gitAbortMerge();
+      gitOutput = "";
+      clearGitNotice();
+      await refreshWorktree();
+      report("Merge aborted", false);
+    } catch (error) {
+      gitOutput = errorMessage(error);
+      report(gitOutput, true);
     }
   }
 
@@ -1300,15 +1532,127 @@
     }
   }
 
+  async function workingCopy(path: string) {
+    const tab = tabs.find((item) => item.path === path);
+    if (tab && !tab.imageUrl) return tab.content;
+    try {
+      return await readFile(path);
+    } catch {
+      return "";
+    }
+  }
+
   async function showChanges() {
     if (!focusedPath) return;
-    const tab = tabs.find((item) => item.path === focusedPath);
     try {
-      const before = await gitHeadFile(focusedPath);
-      const after = tab && !tab.imageUrl ? tab.content : await readFile(focusedPath);
-      diffView = { name: fileName(focusedPath), before, after };
+      diffView = {
+        name: fileName(focusedPath),
+        before: await gitHeadFile(focusedPath),
+        after: await workingCopy(focusedPath),
+        beforeLabel: "HEAD",
+        afterLabel: "Working copy",
+      };
     } catch (error) {
       report(errorMessage(error), true);
+    }
+  }
+
+  async function showFileDiff(path: string, mode: "staged" | "unstaged" | "untracked") {
+    try {
+      const name = fileName(path);
+      if (mode === "staged") {
+        diffView = {
+          name,
+          before: await gitHeadFile(path),
+          after: await gitIndexFile(path),
+          beforeLabel: "HEAD",
+          afterLabel: "Staged",
+        };
+      } else if (mode === "untracked") {
+        diffView = {
+          name,
+          before: "",
+          after: await workingCopy(path),
+          beforeLabel: "Index",
+          afterLabel: "Working copy",
+        };
+      } else {
+        diffView = {
+          name,
+          before: await gitIndexFile(path),
+          after: await workingCopy(path),
+          beforeLabel: "Index",
+          afterLabel: "Working copy",
+        };
+      }
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function takeSide(path: string, side: "ours" | "theirs") {
+    const label = side === "ours" ? "the current branch's version" : "the incoming version";
+    if (!(await confirmChoice(`Use ${label} of ${fileName(path)}?`))) return;
+    try {
+      await gitTakeSide(path, side);
+      gitOutput = "";
+      await refreshWorktree();
+    } catch (error) {
+      gitOutput = errorMessage(error);
+      report(gitOutput, true);
+    }
+  }
+
+  async function mergeBranch(name: string) {
+    if (!name || name === gitBranch) return;
+    if (!(await confirmChoice(`Merge ${name} into ${gitBranch || "the current branch"}?`))) return;
+    try {
+      gitOutput = await gitMerge(name);
+      clearGitNotice();
+      await refreshWorktree();
+      report(`Merged ${name}`, false);
+    } catch (error) {
+      gitOutput = errorMessage(error);
+      report(gitOutput, true);
+      await refreshWorktree();
+    }
+  }
+
+  async function fetchGit() {
+    try {
+      gitOutput = gitSuccess(await withGitLogin((login) => gitFetch(login)));
+      clearGitNotice();
+      await refreshGit();
+      report("Fetched", false);
+    } catch (error) {
+      gitOutput = errorMessage(error);
+      report(gitOutput, true);
+    }
+  }
+
+  async function stashChanges() {
+    try {
+      gitOutput = await gitStash();
+      clearGitNotice();
+      await refreshWorktree();
+      report("Stashed", false);
+    } catch (error) {
+      gitOutput = errorMessage(error);
+      report(gitOutput, true);
+    }
+  }
+
+  async function restoreStash(id: string) {
+    if (!(await confirmChoice(`Restore ${id}?`))) return;
+    try {
+      gitOutput = await gitStashPop(id);
+      clearGitNotice();
+      await refreshWorktree();
+      report("Restored stash", false);
+    } catch (error) {
+      gitOutput = errorMessage(error);
+      report(gitOutput, true);
+      await refreshWorktree();
     }
   }
 
@@ -1732,6 +2076,20 @@
   async function submitTreeName(name: string) {
     const request = nameRequest;
     if (!request) return;
+    if (request.kind === "branch") {
+      nameError = "";
+      try {
+        await gitCreateBranch(name);
+        nameRequest = null;
+        gitOutput = "";
+        clearGitNotice();
+        await refreshWorktree();
+        report(`Created ${name}`, false);
+      } catch (error) {
+        nameError = errorMessage(error);
+      }
+      return;
+    }
     if (request.kind === "symbol") {
       await finishRename(name);
       return;
@@ -2294,9 +2652,18 @@
               changes={gitChanges}
               branch={gitBranch}
               branches={gitBranchNames}
+              ahead={gitAhead}
+              behind={gitBehind}
+              upstream={gitUpstream}
+              merging={gitMerging}
               log={gitLogEntries}
+              stashes={gitStashes}
               output={gitOutput}
+              notice={gitNotice}
+              rejected={gitRejected}
+              publishOffer={gitNotice === noUpstreamNotice}
               onOpen={(path) => void openFile(path)}
+              onCompare={(path, mode) => void showFileDiff(path, mode)}
               onStage={(path) => void stageFile(path)}
               onUnstage={(path) => void unstageFile(path)}
               onDiscard={(path) => void discardFile(path)}
@@ -2304,6 +2671,19 @@
               onCheckout={(name) => void checkoutBranch(name)}
               onPush={() => void transferGit("push")}
               onPull={() => void transferGit("pull")}
+              onSync={() => void syncGit()}
+              onFetch={() => void fetchGit()}
+              onNewBranch={() => {
+                nameError = "";
+                nameRequest = { kind: "branch" };
+              }}
+              onDeleteBranch={(name) => void deleteBranch(name)}
+              onMergeBranch={(name) => void mergeBranch(name)}
+              onPublish={() => void publishBranch()}
+              onAbort={() => void abortMerge()}
+              onTakeSide={(path, side) => void takeSide(path, side)}
+              onStash={() => void stashChanges()}
+              onRestoreStash={(id) => void restoreStash(id)}
             />
           {:else if sidebarMode === "outline"}
             <Outline
@@ -2724,22 +3104,41 @@
   />
 {/if}
 
-{#if nameRequest && (nameRequest.kind === "duplicate" || nameRequest.kind === "symbol")}
+{#if nameRequest && (nameRequest.kind === "duplicate" || nameRequest.kind === "symbol" || nameRequest.kind === "branch")}
   <NameDialog
-    title={nameRequest.kind === "duplicate" ? "Duplicate" : "Rename Symbol"}
+    title={nameRequest.kind === "duplicate" ? "Duplicate" : nameRequest.kind === "branch" ? "New Branch" : "Rename Symbol"}
     initial={nameRequest.kind === "symbol"
       ? nameRequest.path ?? ""
-      : nameRequest.path
-        ? fileName(nameRequest.path)
-        : ""}
+      : nameRequest.kind === "branch"
+        ? ""
+        : nameRequest.path
+          ? fileName(nameRequest.path)
+          : ""}
     error={nameError}
     onSubmit={(name) => void submitTreeName(name)}
     onCancel={() => (nameRequest = null)}
   />
 {/if}
 
+{#if gitLogin}
+  <CredentialDialog
+    error={gitLogin.error}
+    initialUsername={gitLogin.username}
+    initialRemember={gitLogin.remember}
+    onSubmit={(username, secret, remember) => finishGitLogin({ username, secret, remember })}
+    onCancel={() => finishGitLogin(null)}
+  />
+{/if}
+
 {#if diffView}
-  <DiffView name={diffView.name} before={diffView.before} after={diffView.after} onClose={() => (diffView = null)} />
+  <DiffView
+    name={diffView.name}
+    before={diffView.before}
+    after={diffView.after}
+    beforeLabel={diffView.beforeLabel}
+    afterLabel={diffView.afterLabel}
+    onClose={() => (diffView = null)}
+  />
 {/if}
 
 {#if problemsOpen}
