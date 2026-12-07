@@ -2,6 +2,8 @@
 
 Quark is a lightweight and extensible code editor.
 
+![Quark](docs/quark-preview.png)
+
 ## Features
 - Syntax highlighting for 49 supported languages
 - Can load custom extensions and themes
