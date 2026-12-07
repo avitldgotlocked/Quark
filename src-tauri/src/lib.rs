@@ -1,3 +1,4 @@
+mod debug;
 mod editorconfig;
 mod extensions;
 mod git;
@@ -25,6 +26,7 @@ struct AppState {
     terminals: Mutex<terminal::TerminalManager>,
     language_servers: Mutex<lsp::LspManager>,
     live: Mutex<live::LiveServer>,
+    debug: Mutex<debug::DebugManager>,
 }
 
 fn stop_live(state: &AppState) {
@@ -56,6 +58,9 @@ fn set_workspace(state: State<AppState>, path: String) -> Result<Vec<DirEntry>, 
     if let Ok(mut servers) = state.language_servers.lock() {
         servers.shutdown();
     }
+    if let Ok(mut debug) = state.debug.lock() {
+        debug.stop();
+    }
     Ok(entries)
 }
 
@@ -68,6 +73,9 @@ fn clear_workspace(state: State<AppState>) -> Result<(), String> {
     }
     if let Ok(mut servers) = state.language_servers.lock() {
         servers.shutdown();
+    }
+    if let Ok(mut debug) = state.debug.lock() {
+        debug.stop();
     }
     Ok(())
 }
@@ -541,6 +549,69 @@ fn lsp_close(state: State<AppState>, path: String, language: String) -> Result<(
 }
 
 #[tauri::command]
+fn debug_start(
+    app: AppHandle,
+    state: State<AppState>,
+    path: String,
+    language: String,
+    breakpoints: Vec<debug::DebugPoints>,
+) -> Result<(), String> {
+    let root = {
+        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        workspace.root_path().ok_or_else(|| "No workspace open".to_string())?
+    };
+    let mut session = state.debug.lock().map_err(|err| err.to_string())?;
+    session.start(&app, &root, &path, &language, &breakpoints)
+}
+
+#[tauri::command]
+fn debug_stop(state: State<AppState>) -> Result<(), String> {
+    state.debug.lock().map_err(|err| err.to_string())?.stop();
+    Ok(())
+}
+
+#[tauri::command]
+fn debug_continue(state: State<AppState>) -> Result<(), String> {
+    state.debug.lock().map_err(|err| err.to_string())?.resume("continue")
+}
+
+#[tauri::command]
+fn debug_step(state: State<AppState>, kind: String) -> Result<(), String> {
+    let command = match kind.as_str() {
+        "over" => "next",
+        "in" => "stepIn",
+        "out" => "stepOut",
+        _ => return Err("step is not allowed".to_string()),
+    };
+    state.debug.lock().map_err(|err| err.to_string())?.resume(command)
+}
+
+#[tauri::command]
+fn debug_pause(state: State<AppState>) -> Result<(), String> {
+    state.debug.lock().map_err(|err| err.to_string())?.resume("pause")
+}
+
+#[tauri::command]
+fn debug_breakpoints(state: State<AppState>, breakpoints: Vec<debug::DebugPoints>) -> Result<(), String> {
+    let root = {
+        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        workspace.root_path().ok_or_else(|| "No workspace open".to_string())?
+    };
+    let mut session = state.debug.lock().map_err(|err| err.to_string())?;
+    session.set_breakpoints(&root, &breakpoints)
+}
+
+#[tauri::command]
+fn debug_stack(state: State<AppState>) -> Result<Vec<debug::DebugFrame>, String> {
+    state.debug.lock().map_err(|err| err.to_string())?.stack()
+}
+
+#[tauri::command]
+fn debug_variables(state: State<AppState>, frame_id: i64) -> Result<Vec<debug::DebugVariable>, String> {
+    state.debug.lock().map_err(|err| err.to_string())?.variables(frame_id)
+}
+
+#[tauri::command]
 fn lsp_shutdown(state: State<AppState>) -> Result<(), String> {
     let mut servers = state.language_servers.lock().map_err(|err| err.to_string())?;
     servers.shutdown();
@@ -719,6 +790,7 @@ pub fn run() {
             terminals: Mutex::new(terminal::TerminalManager::new()),
             language_servers: Mutex::new(lsp::LspManager::new()),
             live: Mutex::new(live::LiveServer::new()),
+            debug: Mutex::new(debug::DebugManager::new()),
         })
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
@@ -790,6 +862,14 @@ pub fn run() {
             lsp_close,
             lsp_shutdown,
             lsp_request,
+            debug_start,
+            debug_stop,
+            debug_continue,
+            debug_step,
+            debug_pause,
+            debug_breakpoints,
+            debug_stack,
+            debug_variables,
             open_extension_dir,
             workspace_has_html,
             live_status,

@@ -386,6 +386,42 @@ export function updateInstall(): Promise<void> {
   return invoke("update_install");
 }
 
+export type DebugPoint = { path: string; lines: number[] };
+export type DebugFrame = { id: number; name: string; path: string; line: number };
+export type DebugVariable = { name: string; value: string; typeName: string };
+
+export function debugStart(path: string, language: string, breakpoints: DebugPoint[]): Promise<void> {
+  return invoke("debug_start", { path, language, breakpoints });
+}
+
+export function debugStop(): Promise<void> {
+  return invoke("debug_stop");
+}
+
+export function debugContinue(): Promise<void> {
+  return invoke("debug_continue");
+}
+
+export function debugStep(kind: "over" | "in" | "out"): Promise<void> {
+  return invoke("debug_step", { kind });
+}
+
+export function debugPause(): Promise<void> {
+  return invoke("debug_pause");
+}
+
+export function debugBreakpoints(breakpoints: DebugPoint[]): Promise<void> {
+  return invoke("debug_breakpoints", { breakpoints });
+}
+
+export function debugStack(): Promise<DebugFrame[]> {
+  return invoke("debug_stack");
+}
+
+export function debugVariables(frameId: number): Promise<DebugVariable[]> {
+  return invoke("debug_variables", { frameId });
+}
+
 export function errorMessage(error: unknown): string {
   if (typeof error === "string") return error;
   if (error instanceof Error) return error.message;

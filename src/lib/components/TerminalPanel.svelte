@@ -20,6 +20,7 @@
     fontFamily,
     onReady,
     onError,
+    onOpenLocation = () => {},
   }: {
     shell: ShellChoice;
     cwd: string | null;
@@ -28,6 +29,7 @@
     fontFamily: string;
     onReady: (api: { open: () => void; closeActive: () => void; run: (line: string) => Promise<void> }) => void;
     onError: (message: string) => void;
+    onOpenLocation?: (path: string, line: number) => void;
   } = $props();
 
   let sessions = $state<Session[]>([]);
@@ -101,7 +103,7 @@
       <p class="hint"><SquareTerminal size={14} /> Open a terminal to run commands.</p>
     {/if}
     {#each sessions as session (session.id)}
-      <TerminalView id={session.id} active={session.id === activeId} {visible} {theme} {fontFamily} />
+      <TerminalView id={session.id} active={session.id === activeId} {visible} {theme} {fontFamily} {onOpenLocation} />
     {/each}
   </div>
 </div>

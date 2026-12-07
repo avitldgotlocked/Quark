@@ -79,7 +79,7 @@ pub fn status(workspace: &Workspace) -> Result<Vec<GitChange>, String> {
     };
     let output = git_command(&git)
         .current_dir(&root)
-        .args(["status", "--porcelain=v1", "-z"])
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -91,7 +91,10 @@ pub fn status(workspace: &Workspace) -> Result<Vec<GitChange>, String> {
     let text = String::from_utf8_lossy(&output.stdout);
     let mut changes = Vec::new();
     for entry in parse_porcelain(&text) {
-        let relative = entry.path.clone();
+        let relative = entry.path.trim_end_matches(['/', '\\']);
+        if relative.is_empty() {
+            continue;
+        }
         let absolute = root.join(relative);
         if resolve_in_workspace(&root, &absolute).is_err() {
             continue;

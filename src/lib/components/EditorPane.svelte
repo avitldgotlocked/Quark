@@ -8,6 +8,7 @@
   import { sameDiagnostics, underlineDiagnostics } from "$lib/editor/diagnostics";
   import { restoreCursor, revealLine } from "$lib/editor/commands";
   import { blameExtension } from "$lib/editor/blame";
+  import { breakpointExtension } from "$lib/editor/breakpoints";
   import { emmetKeymap } from "$lib/editor/emmet";
   import { lspExtension } from "$lib/editor/lsp";
   import { editorAppearance, editorTabKeymap } from "$lib/editor/keymap";
@@ -42,6 +43,9 @@
     rulerColumn = 80,
     theme,
     diagnostics = [],
+    breakpointLines = [],
+    stoppedLine = null,
+    onToggleBreakpoint = () => {},
     onchange,
     onCursor,
     onReady,
@@ -72,6 +76,9 @@
     rulerColumn?: number;
     theme: ThemeColors;
     diagnostics?: LspDiagnostic[];
+    breakpointLines?: number[];
+    stoppedLine?: number | null;
+    onToggleBreakpoint?: (line: number) => void;
     onchange: (value: string) => void;
     onCursor: (head: number, scrollTop: number, line: number, column: number, firstVisible: number) => void;
     onReady: (view: EditorView) => void;
@@ -91,12 +98,18 @@
   const minimapCompartment = new Compartment();
   const toolsCompartment = new Compartment();
   const readOnlyCompartment = new Compartment();
+  const breakpointCompartment = new Compartment();
+  const breakpointToggle = { fn: (_line: number) => {} };
   const handlers = {
     onchange: (_value: string) => {},
     onCursor: (_head: number, _scrollTop: number, _line: number, _column: number, _firstVisible: number) => {},
     onReady: (_view: EditorView) => {},
     onFocus: () => {},
   };
+
+  $effect(() => {
+    breakpointToggle.fn = onToggleBreakpoint;
+  });
 
   $effect(() => {
     handlers.onchange = onchange;
@@ -125,6 +138,7 @@
             editorAppearance(fontSize, tabSize, wordWrap, useTabs, fontFamily, showWhitespace, showRuler, rulerColumn),
           ),
           readOnlyCompartment.of(EditorState.readOnly.of(readOnly)),
+          breakpointCompartment.of([]),
           minimapCompartment.of(minimap ? minimapExtension() : []),
           languageCompartment.of(language),
           EditorView.updateListener.of((update) => {
@@ -236,6 +250,15 @@
     ];
     if (!ready || !view) return;
     view.dispatch({ effects: toolsCompartment.reconfigure(tools) });
+  });
+
+  $effect(() => {
+    const lines = breakpointLines;
+    const stopped = stoppedLine;
+    if (!ready || !view) return;
+    view.dispatch({
+      effects: breakpointCompartment.reconfigure(breakpointExtension(lines, stopped, (line) => breakpointToggle.fn(line))),
+    });
   });
 
   $effect(() => {
@@ -369,6 +392,29 @@
     background: var(--panel);
     color: var(--text);
     border: 1px solid var(--border);
+  }
+
+  .editor-host :global(.cm-breakpoint-gutter) {
+    width: 14px;
+    cursor: pointer;
+  }
+
+  .editor-host :global(.cm-breakpoint-dot),
+  .editor-host :global(.cm-debug-stop) {
+    display: block;
+    width: 8px;
+    height: 8px;
+    margin: 5px auto 0;
+    border-radius: 50%;
+    background: var(--error);
+  }
+
+  .editor-host :global(.cm-debug-stop) {
+    border-radius: 1px;
+  }
+
+  .editor-host :global(.cm-debug-line) {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
   }
 
   .editor-host :global(.cm-minimap) {

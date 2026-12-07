@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
+  import { isExternalHref } from "$lib/paths";
   import "../app.css";
 
   let { children } = $props();
@@ -22,13 +23,17 @@
   function openOutside(event: MouseEvent) {
     const anchor = linkTarget(event);
     if (!anchor) return;
-    const raw = anchor.getAttribute("href");
+    const raw = anchor.getAttribute("href")?.trim();
     if (!raw || raw.startsWith("#")) return;
     event.preventDefault();
     event.stopPropagation();
-    const url = anchor.href;
-    if (!/^(https?:|mailto:)/i.test(url)) return;
-    void openUrl(url);
+    if (isExternalHref(raw)) {
+      void openUrl(raw.startsWith("//") ? `https:${raw}` : raw);
+      return;
+    }
+    if (anchor.closest(".markdown-preview")) {
+      window.dispatchEvent(new CustomEvent("quark-open-link", { detail: raw }));
+    }
   }
 
   onMount(() => {
@@ -37,16 +42,17 @@
       if (url) void openUrl(String(url));
       return null;
     };
-    document.addEventListener("click", openOutside, true);
-    document.addEventListener("auxclick", openOutside, true);
     return () => {
       window.open = previousOpen;
-      document.removeEventListener("click", openOutside, true);
-      document.removeEventListener("auxclick", openOutside, true);
     };
   });
 </script>
 
-<svelte:window oncontextmenu={(event) => event.preventDefault()} onkeydown={blockInspect} />
+<svelte:window
+  oncontextmenu={(event) => event.preventDefault()}
+  onkeydown={blockInspect}
+  onclickcapture={openOutside}
+  onauxclickcapture={openOutside}
+/>
 
 {@render children()}

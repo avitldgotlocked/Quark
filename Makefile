@@ -27,10 +27,13 @@ install: build
 	run install -Dm644 src-tauri/icons/32x32.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/32x32/apps/quark.png"; \
 	run install -Dm644 src-tauri/icons/128x128.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/128x128/apps/quark.png"; \
 	run install -Dm644 src-tauri/icons/128x128@2x.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/256x256/apps/quark.png"; \
-	rm -f "$$desktop"; \
-	if [ -z "$(DESTDIR)" ] && [ -f "$(PREFIX)/share/icons/hicolor/index.theme" ] && command -v gtk-update-icon-cache >/dev/null 2>&1; then \
-		run gtk-update-icon-cache -q "$(PREFIX)/share/icons/hicolor" || true; \
+	run install -Dm644 src-tauri/icons/icon.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps/quark.png"; \
+	run install -Dm644 src-tauri/icons/128x128.png "$(DESTDIR)$(PREFIX)/share/pixmaps/quark.png"; \
+	theme="$(DESTDIR)$(PREFIX)/share/icons/hicolor/index.theme"; \
+	if [ -f "$$theme" ] && cmp -s src-tauri/icons/hicolor.index.theme "$$theme"; then \
+		run rm -f "$$theme" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/icon-theme.cache"; \
 	fi; \
+	rm -f "$$desktop"; \
 	if [ -z "$(DESTDIR)" ] && command -v update-desktop-database >/dev/null 2>&1; then \
 		run update-desktop-database "$(PREFIX)/share/applications" || true; \
 	fi
@@ -42,4 +45,10 @@ uninstall:
 	run rm -f "$(DESTDIR)$(PREFIX)/share/applications/$(APP_ID).desktop"; \
 	run rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/32x32/apps/quark.png"; \
 	run rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/128x128/apps/quark.png"; \
-	run rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/256x256/apps/quark.png"
+	run rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/256x256/apps/quark.png"; \
+	run rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps/quark.png"; \
+	run rm -f "$(DESTDIR)$(PREFIX)/share/pixmaps/quark.png"; \
+	theme="$(DESTDIR)$(PREFIX)/share/icons/hicolor/index.theme"; \
+	if [ -f "$$theme" ] && cmp -s src-tauri/icons/hicolor.index.theme "$$theme"; then \
+		run rm -f "$$theme" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/icon-theme.cache"; \
+	fi

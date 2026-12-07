@@ -32,7 +32,7 @@ export const defaultSettings: Settings = {
   wordWrap: false,
   showExplorer: true,
   showTerminal: false,
-  sidebarWidth: 260,
+  sidebarWidth: 340,
   terminalHeight: 200,
   shell: defaultShell(),
   theme: "one-dark",
@@ -104,7 +104,7 @@ export function normalizeSettings(input: unknown): Settings {
     wordWrap: booleanOrDefault(source.wordWrap, defaultSettings.wordWrap),
     showExplorer: booleanOrDefault(source.showExplorer, defaultSettings.showExplorer),
     showTerminal: booleanOrDefault(source.showTerminal, defaultSettings.showTerminal),
-    sidebarWidth: numberOrDefault(source.sidebarWidth, defaultSettings.sidebarWidth, 160, 480),
+    sidebarWidth: numberOrDefault(source.sidebarWidth, defaultSettings.sidebarWidth, 320, 480),
     terminalHeight: numberOrDefault(
       source.terminalHeight,
       defaultSettings.terminalHeight,
@@ -125,7 +125,7 @@ export function normalizeSettings(input: unknown): Settings {
 }
 
 export function clampSidebarWidth(width: number): number {
-  return Math.min(480, Math.max(160, Math.round(width)));
+  return Math.min(480, Math.max(320, Math.round(width)));
 }
 
 export function clampTerminalHeight(height: number): number {

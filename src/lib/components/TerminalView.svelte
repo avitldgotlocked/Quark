@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { findLocations } from "$lib/debug/locations";
   import { FitAddon } from "@xterm/addon-fit";
   import { Terminal } from "@xterm/xterm";
   import { onMount } from "svelte";
@@ -14,18 +15,25 @@
     visible,
     theme,
     fontFamily = DEFAULT_FONT_FAMILY,
+    onOpenLocation = () => {},
   }: {
     id: number;
     active: boolean;
     visible: boolean;
     theme: ThemeColors;
     fontFamily?: string;
+    onOpenLocation?: (path: string, line: number) => void;
   } = $props();
 
   let host: HTMLDivElement | undefined;
   let term: Terminal | undefined;
   let fit: FitAddon | undefined;
   let fitted = { rows: 0, cols: 0 };
+  const openLocation = { fn: (_path: string, _line: number) => {} };
+
+  $effect(() => {
+    openLocation.fn = onOpenLocation;
+  });
 
   function refit() {
     if (!fit || !term || !active || !visible) return;
@@ -48,6 +56,27 @@
     fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    term.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        const row = term?.buffer.active.getLine(bufferLineNumber - 1);
+        if (!row) {
+          callback(undefined);
+          return;
+        }
+        const text = row.translateToString(true);
+        const links = findLocations(text).map((location) => ({
+          range: {
+            start: { x: location.start + 1, y: bufferLineNumber },
+            end: { x: location.end + 1, y: bufferLineNumber },
+          },
+          text: location.path,
+          activate() {
+            openLocation.fn(location.path, location.line);
+          },
+        }));
+        callback(links);
+      },
+    });
     term.onData((data) => {
       void terminalWrite(id, data);
     });

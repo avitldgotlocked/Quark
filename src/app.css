@@ -589,10 +589,12 @@ span.side-name {
 
 .markdown-preview :global(a) {
   color: var(--accent);
+  cursor: pointer;
 }
 
 .side-modes {
   display: flex;
+  flex-wrap: nowrap;
   gap: 2px;
   padding: 0 6px;
   border-bottom: 1px solid var(--border);
@@ -607,7 +609,8 @@ span.side-name {
   border: 0;
   border-bottom: 2px solid transparent;
   border-radius: 0;
-  padding: 8px 8px 6px;
+  padding: 8px 6px 6px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -679,6 +682,42 @@ span.side-name {
   min-width: 0;
   overflow: hidden;
   background: var(--panel);
+  display: flex;
+  flex-direction: column;
+}
+
+.bottom-tabs {
+  display: flex;
+  gap: 2px;
+  flex: none;
+  background: var(--panel);
+}
+
+.bottom-tabs button {
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  padding: 6px 10px;
+  cursor: pointer;
+}
+
+.bottom-tabs button[aria-pressed="true"] {
+  background: var(--bg);
+  color: var(--text);
+}
+
+.bottom-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.bottom-body > div {
+  height: 100%;
+}
+
+.bottom-hidden {
+  display: none;
 }
 
 .terminal-pane.collapsed {

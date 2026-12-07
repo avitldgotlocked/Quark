@@ -28,6 +28,14 @@
     allowFile,
     createDir,
     createFile,
+    debugBreakpoints,
+    debugContinue,
+    debugPause,
+    debugStack,
+    debugStart,
+    debugStep,
+    debugStop,
+    debugVariables,
     deletePath,
     duplicatePath,
     errorMessage,
@@ -87,6 +95,9 @@
     updateInstall,
     workspaceHasHtml,
     writeFile,
+    type DebugFrame,
+    type DebugPoint,
+    type DebugVariable,
     type DirEntry,
     type EditorConfig,
     type GitChange,
@@ -101,7 +112,10 @@
     type LspDiagnostic,
     type SearchMatch,
   } from "$lib/api";
+  import Bug from "@lucide/svelte/icons/bug";
   import CommandPalette from "$lib/components/CommandPalette.svelte";
+  import DebugOutput from "$lib/components/DebugOutput.svelte";
+  import DebugPanel from "$lib/components/DebugPanel.svelte";
   import CredentialDialog from "$lib/components/CredentialDialog.svelte";
   import DiffView from "$lib/components/DiffView.svelte";
   import KeybindingsDialog from "$lib/components/KeybindingsDialog.svelte";
@@ -150,7 +164,7 @@
   import { ensureLspEvents, onLspDiagnostics } from "$lib/lspEvents";
   import { isTreeDrag, treeDragPath } from "$lib/drag";
   import { renderMarkdown } from "$lib/markdown";
-  import { directoryName, fileName, isInside, joinPath, pathsEqual } from "$lib/paths";
+  import { directoryName, fileName, isInside, joinPath, pathsEqual, resolveDocumentLink } from "$lib/paths";
   import { packageScripts, scriptCommand } from "$lib/scripts";
   import {
     loadSession,
@@ -238,7 +252,15 @@
   let acceptSessionWrites = $state(false);
   let gitFiles = $state<Record<string, GitStatus>>({});
   let gitChanges = $state<GitChange[]>([]);
-  let sidebarMode = $state<"files" | "changes" | "outline">("files");
+  let sidebarMode = $state<"files" | "changes" | "outline" | "debug">("files");
+  let bottomMode = $state<"terminal" | "output">("terminal");
+  let debugPoints = $state<DebugPoint[]>([]);
+  let debugStatus = $state<"idle" | "running" | "paused">("idle");
+  let debugFrames = $state<DebugFrame[]>([]);
+  let debugLocals = $state<DebugVariable[]>([]);
+  let debugFrameId = $state<number | null>(null);
+  let debugOutput = $state("");
+  let stoppedAt = $state<{ path: string; line: number } | null>(null);
   let dropTarget = $state<string | null>(null);
   let secondaryPath = $state<string | null>(null);
   let focusedPane = $state<"primary" | "secondary">("primary");
@@ -670,6 +692,19 @@
     await openFile(path);
   }
 
+  $effect(() => {
+    const file = previewTab?.path ?? null;
+    const root = rootPath;
+    const openLinkedFile = (event: Event) => {
+      const raw = (event as CustomEvent<string>).detail;
+      if (!file || !raw) return;
+      const path = resolveDocumentLink(file, raw, root);
+      if (path) void openRecentFile(path);
+    };
+    window.addEventListener("quark-open-link", openLinkedFile);
+    return () => window.removeEventListener("quark-open-link", openLinkedFile);
+  });
+
   function askRename(path: string) {
     nameError = "";
     sidebarMode = "files";
@@ -1052,6 +1087,12 @@
       { id: "edit.format", title: "Format Document", run: () => void formatActive() },
       { id: "edit.comment", title: "Toggle Comment", run: () => void runEdit("comment") },
       { id: "edit.duplicate", title: "Duplicate Line", run: () => void runEdit("duplicate") },
+      { id: "debug.start", title: "Start Debugging", run: () => void startDebugging() },
+      { id: "debug.breakpoint", title: "Toggle Breakpoint", run: () => focusedPath && toggleBreakpoint(focusedPath, caretLine) },
+      { id: "debug.stepOver", title: "Step Over", run: () => void stepDebugging("over") },
+      { id: "debug.stepIn", title: "Step Into", run: () => void stepDebugging("in") },
+      { id: "debug.stepOut", title: "Step Out", run: () => void stepDebugging("out") },
+      { id: "debug.stop", title: "Stop Debugging", run: () => void stopDebugging() },
       { id: "view.find", title: "Find in Files", run: () => (findOpen = true) },
       { id: "preferences.settings", title: "Settings", run: () => (settingsOpen = true) },
       { id: "preferences.extensions", title: "Extensions", run: () => void showExtensions() },
@@ -2114,6 +2155,175 @@
     await submitName(name);
   }
 
+  const noBreakpoints: number[] = [];
+
+  function breakpointLines(path: string) {
+    return debugPoints.find((item) => pathKey(item.path) === pathKey(path))?.lines ?? noBreakpoints;
+  }
+
+  function stoppedLineFor(path: string) {
+    if (!stoppedAt || pathKey(stoppedAt.path) !== pathKey(path)) return null;
+    return stoppedAt.line;
+  }
+
+  function resolveDebugPath(path: string) {
+    if (/^[A-Za-z]:[\\/]/.test(path) || path.startsWith("/") || path.startsWith("\\\\")) return path;
+    if (!rootPath) return path;
+    const root = rootPath.replace(/[\\/]+$/, "");
+    const slash = root.includes("\\") ? "\\" : "/";
+    const rest = path.replace(/^\.[\\/]/, "").replace(/^[\\/]+/, "").replace(/[\\/]/g, slash);
+    return `${root}${slash}${rest}`;
+  }
+
+  function toggleBreakpoint(path: string, line: number) {
+    const index = debugPoints.findIndex((item) => pathKey(item.path) === pathKey(path));
+    const current = index >= 0 ? debugPoints[index].lines : [];
+    const lines = current.includes(line)
+      ? current.filter((item) => item !== line)
+      : [...current, line].sort((left, right) => left - right);
+    if (lines.length === 0) debugPoints = debugPoints.filter((item) => pathKey(item.path) !== pathKey(path));
+    else if (index >= 0) debugPoints[index] = { path, lines };
+    else debugPoints = [...debugPoints, { path, lines }];
+    if (debugStatus !== "idle") void debugBreakpoints(debugPoints).catch((error) => report(errorMessage(error), true));
+  }
+
+  function debuggableLanguage(languageId: string | null) {
+    if (languageId === "python" || languageId === "go" || languageId === "php") return languageId;
+    if (
+      languageId === "javascript" ||
+      languageId === "javascriptreact" ||
+      languageId === "typescript" ||
+      languageId === "typescriptreact"
+    ) {
+      return languageId;
+    }
+    return null;
+  }
+
+  function showDebugPane() {
+    bottomMode = "output";
+    sidebarMode = "debug";
+    if (!settings.showTerminal) updateSettings({ ...settings, showTerminal: true });
+  }
+
+  async function showDebugFrame(frame: DebugFrame) {
+    debugFrameId = frame.id;
+    if (frame.path) {
+      await openFile(resolveDebugPath(frame.path));
+      cursorLine = frame.line;
+      bump(resolveDebugPath(frame.path), "line");
+    }
+    try {
+      debugLocals = await debugVariables(frame.id);
+    } catch (error) {
+      debugLocals = [];
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function refreshDebugPause(path: string, line: number) {
+    debugStatus = "paused";
+    const resolved = path ? resolveDebugPath(path) : "";
+    if (resolved) stoppedAt = { path: resolved, line };
+    showDebugPane();
+    try {
+      debugFrames = await debugStack();
+    } catch {
+      debugFrames = [];
+    }
+    const frame =
+      debugFrames.find((item) => resolved && pathKey(resolveDebugPath(item.path)) === pathKey(resolved)) ?? debugFrames[0];
+    if (frame) await showDebugFrame(frame);
+    else if (resolved) {
+      await openFile(resolved);
+      cursorLine = line;
+      bump(resolved, "line");
+    }
+  }
+
+  function finishDebugging() {
+    debugStatus = "idle";
+    stoppedAt = null;
+    debugFrames = [];
+    debugLocals = [];
+    debugFrameId = null;
+  }
+
+  async function startDebugging() {
+    if (debugStatus === "paused") {
+      await continueDebugging();
+      return;
+    }
+    const tab = tabs.find((item) => item.path === focusedPath);
+    if (!tab) {
+      report("Open a file first", true);
+      return;
+    }
+    const language = debuggableLanguage(tab.languageId);
+    if (!language) {
+      report("This file cannot be debugged.", true);
+      return;
+    }
+    debugOutput = "";
+    debugStatus = "running";
+    stoppedAt = null;
+    debugFrames = [];
+    debugLocals = [];
+    showDebugPane();
+    try {
+      await debugStart(tab.path, language, debugPoints);
+      report(`Debugging ${tab.name}`, false);
+    } catch (error) {
+      finishDebugging();
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function continueDebugging() {
+    debugStatus = "running";
+    stoppedAt = null;
+    try {
+      await debugContinue();
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function stepDebugging(kind: "over" | "in" | "out") {
+    if (debugStatus !== "paused") return;
+    debugStatus = "running";
+    stoppedAt = null;
+    try {
+      await debugStep(kind);
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function pauseDebugging() {
+    try {
+      await debugPause();
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+  }
+
+  async function stopDebugging() {
+    try {
+      await debugStop();
+    } catch (error) {
+      report(errorMessage(error), true);
+    }
+    finishDebugging();
+  }
+
+  async function openDebugLocation(path: string, line: number) {
+    const resolved = resolveDebugPath(path);
+    await openFile(resolved);
+    cursorLine = line;
+    bump(resolved, "line");
+  }
+
   function runWindowCommand(command: string) {
     rememberCommand(command);
     if (command === "file.save") void saveActive();
@@ -2126,6 +2336,13 @@
     else if (command === "edit.references") void findReferences();
     else if (command === "edit.rename") void renameSymbol();
     else if (command === "edit.quickFix") void quickFix();
+    else if (command === "debug.start") void startDebugging();
+    else if (command === "debug.breakpoint") {
+      if (focusedPath) toggleBreakpoint(focusedPath, caretLine);
+    } else if (command === "debug.stepOver") void stepDebugging("over");
+    else if (command === "debug.stepIn") void stepDebugging("in");
+    else if (command === "debug.stepOut") void stepDebugging("out");
+    else if (command === "debug.stop") void stopDebugging();
     else void runCommand(command);
   }
 
@@ -2426,6 +2643,22 @@
       runWindowCommand(command);
     };
     window.addEventListener("keydown", onKey, true);
+    const stopDebugEvents: (() => void)[] = [];
+    void Promise.all([
+      listen<{ text: string }>("debug-output", (event) => {
+        debugOutput = `${debugOutput}${event.payload.text}`.slice(-200_000);
+      }),
+      listen<{ path: string; line: number }>("debug-stopped", (event) => {
+        void refreshDebugPause(event.payload.path, event.payload.line);
+      }),
+      listen("debug-terminated", () => {
+        if (debugStatus !== "idle") report("Debugging finished", false);
+        finishDebugging();
+      }),
+    ]).then((unlistens) => {
+      if (dropListening) stopDebugEvents.push(...unlistens);
+      else unlistens.forEach((unlisten) => unlisten());
+    });
     let lastFocusRefresh = 0;
     const onFocus = () => {
       const now = Date.now();
@@ -2496,6 +2729,7 @@
     })();
     return () => {
       dropListening = false;
+      stopDebugEvents.forEach((unlisten) => unlisten());
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("error", onWindowError);
@@ -2608,6 +2842,7 @@
           <button type="button" aria-pressed={sidebarMode === "files"} onclick={() => (sidebarMode = "files")}><Files size={14} /> Files</button>
           <button type="button" aria-pressed={sidebarMode === "changes"} onclick={() => (sidebarMode = "changes")}><GitBranch size={14} /> Changes</button>
           <button type="button" aria-pressed={sidebarMode === "outline"} onclick={() => (sidebarMode = "outline")}><ListTree size={14} /> Outline</button>
+          <button type="button" aria-pressed={sidebarMode === "debug"} onclick={() => (sidebarMode = "debug")}><Bug size={14} /> Debug</button>
         </div>
         {#if sidebarMode === "files"}
           <div class="side-title">
@@ -2684,6 +2919,21 @@
               onTakeSide={(path, side) => void takeSide(path, side)}
               onStash={() => void stashChanges()}
               onRestoreStash={(id) => void restoreStash(id)}
+            />
+          {:else if sidebarMode === "debug"}
+            <DebugPanel
+              status={debugStatus}
+              frames={debugFrames}
+              variables={debugLocals}
+              selectedFrame={debugFrameId}
+              onStart={() => void startDebugging()}
+              onContinue={() => void continueDebugging()}
+              onStop={() => void stopDebugging()}
+              onPause={() => void pauseDebugging()}
+              onStepOver={() => void stepDebugging("over")}
+              onStepIn={() => void stepDebugging("in")}
+              onStepOut={() => void stepDebugging("out")}
+              onSelectFrame={(frame) => void showDebugFrame(frame)}
             />
           {:else if sidebarMode === "outline"}
             <Outline
@@ -2813,6 +3063,9 @@
               rulerColumn={settings.rulerColumn}
               theme={activeTheme}
               diagnostics={fileDiagnostics(primaryTab.path)}
+              breakpointLines={breakpointLines(primaryTab.path)}
+              stoppedLine={stoppedLineFor(primaryTab.path)}
+              onToggleBreakpoint={(line) => toggleBreakpoint(primaryTab.path, line)}
               onchange={(value) => onEditorChange(primaryTab.path, value)}
               onCursor={(head, scroll, line, column, first) => onEditorCursor(primaryTab.path, head, scroll, line, column, first)}
               onReady={(view) => bindView(primaryTab.path, view)}
@@ -2910,6 +3163,9 @@
               rulerColumn={settings.rulerColumn}
               theme={activeTheme}
               diagnostics={fileDiagnostics(secondaryTab.path)}
+              breakpointLines={breakpointLines(secondaryTab.path)}
+              stoppedLine={stoppedLineFor(secondaryTab.path)}
+              onToggleBreakpoint={(line) => toggleBreakpoint(secondaryTab.path, line)}
               onchange={(value) => onEditorChange(secondaryTab.path, value)}
               onCursor={(head, scroll, line, column, first) => onEditorCursor(secondaryTab.path, head, scroll, line, column, first)}
               onReady={(view) => bindView(secondaryTab.path, view)}
@@ -2935,15 +3191,27 @@
         class:collapsed={!settings.showTerminal}
         style:height={settings.showTerminal ? `${settings.terminalHeight}px` : "0px"}
       >
-        <TerminalPanel
-          shell={settings.shell}
-          cwd={rootPath}
-          visible={settings.showTerminal}
-          theme={activeTheme}
-          fontFamily={settings.fontFamily}
-          onReady={(api) => (terminalApi = api)}
-          onError={(message) => report(message, true)}
-        />
+        <div class="bottom-tabs">
+          <button type="button" aria-pressed={bottomMode === "terminal"} onclick={() => (bottomMode = "terminal")}>Terminal</button>
+          <button type="button" aria-pressed={bottomMode === "output"} onclick={() => (bottomMode = "output")}>Debug output</button>
+        </div>
+        <div class="bottom-body">
+          <div class:bottom-hidden={bottomMode !== "terminal"}>
+            <TerminalPanel
+              shell={settings.shell}
+              cwd={rootPath}
+              visible={settings.showTerminal && bottomMode === "terminal"}
+              theme={activeTheme}
+              fontFamily={settings.fontFamily}
+              onReady={(api) => (terminalApi = api)}
+              onError={(message) => report(message, true)}
+              onOpenLocation={(path, line) => void openDebugLocation(path, line)}
+            />
+          </div>
+          <div class:bottom-hidden={bottomMode !== "output"}>
+            <DebugOutput text={debugOutput} onOpen={(path, line) => void openDebugLocation(path, line)} />
+          </div>
+        </div>
       </div>
     </section>
   </div>
