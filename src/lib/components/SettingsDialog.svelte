@@ -105,6 +105,15 @@
     <label class="check">
       <input
         type="checkbox"
+        checked={settings.formatOnType}
+        onchange={(event) => patch({ formatOnType: event.currentTarget.checked })}
+      />
+      Format on type
+    </label>
+
+    <label class="check">
+      <input
+        type="checkbox"
         checked={settings.autoSave}
         onchange={(event) => patch({ autoSave: event.currentTarget.checked })}
       />
@@ -156,6 +165,17 @@
         onchange={(event) => patch({ showExplorer: event.currentTarget.checked })}
       />
       Show explorer
+    </label>
+
+    <label>
+      Side bar
+      <select
+        value={settings.sidebarSide}
+        onchange={(event) => patch({ sidebarSide: event.currentTarget.value === "right" ? "right" : "left" })}
+      >
+        <option value="left">Left</option>
+        <option value="right">Right</option>
+      </select>
     </label>
 
     <label class="check">

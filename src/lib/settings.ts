@@ -2,6 +2,7 @@ import { isExtensionId } from "./ids";
 import { defaultBindings, normalizeChord } from "./keybindings";
 
 export type ShellChoice = "powershell" | "cmd" | "bash" | "sh" | "zsh";
+export type SidebarSide = "left" | "right";
 
 export const DEFAULT_FONT_FAMILY = "Consolas, ui-monospace, monospace";
 const FONT_FAMILY = /^[A-Za-z0-9 ,'"-]{1,80}$/;
@@ -11,6 +12,7 @@ export type Settings = {
   tabSize: number;
   wordWrap: boolean;
   showExplorer: boolean;
+  sidebarSide: SidebarSide;
   showTerminal: boolean;
   sidebarWidth: number;
   terminalHeight: number;
@@ -19,6 +21,7 @@ export type Settings = {
   minimap: boolean;
   keybindings: Record<string, string>;
   formatOnSave: boolean;
+  formatOnType: boolean;
   fontFamily: string;
   autoSave: boolean;
   showWhitespace: boolean;
@@ -31,14 +34,16 @@ export const defaultSettings: Settings = {
   tabSize: 2,
   wordWrap: false,
   showExplorer: true,
+  sidebarSide: "left",
   showTerminal: false,
-  sidebarWidth: 340,
+  sidebarWidth: 408,
   terminalHeight: 200,
   shell: defaultShell(),
   theme: "one-dark",
   minimap: false,
   keybindings: {},
   formatOnSave: false,
+  formatOnType: false,
   fontFamily: DEFAULT_FONT_FAMILY,
   autoSave: false,
   showWhitespace: false,
@@ -103,8 +108,9 @@ export function normalizeSettings(input: unknown): Settings {
     tabSize: numberOrDefault(source.tabSize, defaultSettings.tabSize, 1, 8),
     wordWrap: booleanOrDefault(source.wordWrap, defaultSettings.wordWrap),
     showExplorer: booleanOrDefault(source.showExplorer, defaultSettings.showExplorer),
+    sidebarSide: source.sidebarSide === "right" ? "right" : "left",
     showTerminal: booleanOrDefault(source.showTerminal, defaultSettings.showTerminal),
-    sidebarWidth: numberOrDefault(source.sidebarWidth, defaultSettings.sidebarWidth, 320, 480),
+    sidebarWidth: sidebarWidthOrDefault(source.sidebarWidth),
     terminalHeight: numberOrDefault(
       source.terminalHeight,
       defaultSettings.terminalHeight,
@@ -116,6 +122,7 @@ export function normalizeSettings(input: unknown): Settings {
     minimap: booleanOrDefault(source.minimap, defaultSettings.minimap),
     keybindings: normalizeKeybindings(source.keybindings),
     formatOnSave: booleanOrDefault(source.formatOnSave, defaultSettings.formatOnSave),
+    formatOnType: booleanOrDefault(source.formatOnType, defaultSettings.formatOnType),
     fontFamily: normalizeFontFamily(source.fontFamily),
     autoSave: booleanOrDefault(source.autoSave, defaultSettings.autoSave),
     showWhitespace: booleanOrDefault(source.showWhitespace, defaultSettings.showWhitespace),
@@ -125,7 +132,7 @@ export function normalizeSettings(input: unknown): Settings {
 }
 
 export function clampSidebarWidth(width: number): number {
-  return Math.min(480, Math.max(320, Math.round(width)));
+  return Math.min(640, Math.max(408, Math.round(width)));
 }
 
 export function clampTerminalHeight(height: number): number {
@@ -158,6 +165,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function rulerColumnOrDefault(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return defaultSettings.rulerColumn;
   return Math.min(200, Math.max(40, Math.round(value)));
+}
+
+function sidebarWidthOrDefault(value: unknown): number {
+  if (value === 520) return defaultSettings.sidebarWidth;
+  return numberOrDefault(value, defaultSettings.sidebarWidth, 408, 640);
 }
 
 function numberOrDefault(value: unknown, fallback: number, min: number, max: number): number {

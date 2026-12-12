@@ -1,0 +1,105 @@
+import { cTokenizer } from "./c";
+import {
+  clojureTokenizer,
+  cmakeTokenizer,
+  dartTokenizer,
+  diffTokenizer,
+  dockerTokenizer,
+  elmTokenizer,
+  erlangTokenizer,
+  fortranTokenizer,
+  groovyTokenizer,
+  haskellTokenizer,
+  iniTokenizer,
+  juliaTokenizer,
+  nginxTokenizer,
+  objectivecTokenizer,
+  objectivecppTokenizer,
+  pascalTokenizer,
+  perlTokenizer,
+  protobufTokenizer,
+  rTokenizer,
+  sassTokenizer,
+  scalaTokenizer,
+  stylusTokenizer,
+  swiftTokenizer,
+  vbTokenizer,
+  xmlTokenizer,
+} from "./legacy";
+import {
+  csharpTokenizer,
+  javaTokenizer,
+  kotlinTokenizer,
+  luaTokenizer,
+  powershellTokenizer,
+  rubyTokenizer,
+  sqlTokenizer,
+  tomlTokenizer,
+  yamlTokenizer,
+} from "./more";
+import { javascriptTokenizer } from "./javascript";
+import { jsonTokenizer } from "./json";
+import { pythonTokenizer } from "./python";
+import { rustTokenizer } from "./rust";
+import { shellTokenizer } from "./shell";
+import { cssTokenizer, goTokenizer, htmlTokenizer, markdownTokenizer, phpTokenizer } from "./web";
+import type { Tokenizer } from "../stream";
+
+const tokenizers = new Map<string, Tokenizer>([
+  ["javascript", javascriptTokenizer(false)],
+  ["jsx", javascriptTokenizer(false)],
+  ["javascriptreact", javascriptTokenizer(false)],
+  ["typescript", javascriptTokenizer(true)],
+  ["tsx", javascriptTokenizer(true)],
+  ["typescriptreact", javascriptTokenizer(true)],
+  ["json", jsonTokenizer],
+  ["python", pythonTokenizer],
+  ["rust", rustTokenizer],
+  ["html", htmlTokenizer],
+  ["css", cssTokenizer],
+  ["markdown", markdownTokenizer],
+  ["go", goTokenizer],
+  ["php", phpTokenizer],
+  ["c", cTokenizer(false)],
+  ["cpp", cTokenizer(true)],
+  ["shell", shellTokenizer],
+  ["java", javaTokenizer],
+  ["csharp", csharpTokenizer],
+  ["kotlin", kotlinTokenizer],
+  ["ruby", rubyTokenizer],
+  ["lua", luaTokenizer],
+  ["sql", sqlTokenizer],
+  ["yaml", yamlTokenizer],
+  ["toml", tomlTokenizer],
+  ["powershell", powershellTokenizer],
+  ["scala", scalaTokenizer],
+  ["dart", dartTokenizer],
+  ["objectivec", objectivecTokenizer],
+  ["objectivecpp", objectivecppTokenizer],
+  ["xml", xmlTokenizer],
+  ["swift", swiftTokenizer],
+  ["haskell", haskellTokenizer],
+  ["clojure", clojureTokenizer],
+  ["elm", elmTokenizer],
+  ["erlang", erlangTokenizer],
+  ["julia", juliaTokenizer],
+  ["perl", perlTokenizer],
+  ["r", rTokenizer],
+  ["cmake", cmakeTokenizer],
+  ["docker", dockerTokenizer],
+  ["ini", iniTokenizer],
+  ["diff", diffTokenizer],
+  ["protobuf", protobufTokenizer],
+  ["vb", vbTokenizer],
+  ["fortran", fortranTokenizer],
+  ["groovy", groovyTokenizer],
+  ["pascal", pascalTokenizer],
+  ["nginx", nginxTokenizer],
+  ["sass", sassTokenizer],
+  ["stylus", stylusTokenizer],
+]);
+
+export function tokenizerFor(languageId: string | null | undefined): Tokenizer | null {
+  if (!languageId) return null;
+  return tokenizers.get(languageId) ?? null;
+}

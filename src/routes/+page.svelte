@@ -1,6 +1,5 @@
 <script lang="ts">
-  import type { EditorView } from "@codemirror/view";
-  import type { Extension } from "@codemirror/state";
+  import type { EngineView } from "$lib/engine/view";
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -69,6 +68,10 @@
     historyRecord,
     importDropped,
     installExtension,
+    marketplaceInstall,
+    readExtensionWorkspace,
+    setExtensionDenials,
+    writeExtensionWorkspace,
     listDir,
     listExtensions,
     listWorkspaceFiles,
@@ -123,6 +126,8 @@
   import SourceControl from "$lib/components/SourceControl.svelte";
   import EditorPane from "$lib/components/EditorPane.svelte";
   import ExtensionsDialog from "$lib/components/ExtensionsDialog.svelte";
+  import MarketplacePanel from "$lib/components/MarketplacePanel.svelte";
+  import Puzzle from "@lucide/svelte/icons/puzzle";
   import FileTree from "$lib/components/FileTree.svelte";
   import FindDialog from "$lib/components/FindDialog.svelte";
   import HistoryDialog from "$lib/components/HistoryDialog.svelte";
@@ -138,20 +143,26 @@
   import UpdateDialog from "$lib/components/UpdateDialog.svelte";
   import { performEditorAction, type EditorAction } from "$lib/editor/commands";
   import { builtinExtension } from "$lib/editor/builtin";
+  import { detectLanguage } from "$lib/editor/detect";
   import {
     commandById,
     formatterFor,
+    languageById,
     languageForPath,
     listCommands,
     listThemes,
     registerExtension,
     unregisterExtension,
   } from "$lib/editor/registry";
-  import { bindingKeymap } from "$lib/editor/bindings";
   import {
+    activateForCommand,
+    activateForLanguage,
     activateInstalledExtensions,
+    advertisedCommands,
     applyOpenFileHooks,
+    loadDenials,
     loadDisabledExtensions,
+    setPermissionDenied,
     setExtensionEnabled,
     type LoadedExtension,
   } from "$lib/extensions";
@@ -159,6 +170,7 @@
   import { applyTextEdits, workspaceChanges } from "$lib/lsp/edits";
   import { breadcrumbAt, codeLocations, flattenSymbols, indentTrail, lineEnding, outlineFromSource, retargetPath, type SymbolItem } from "$lib/lsp/symbols";
   import { pathToUri, uriToPath } from "$lib/lsp/uri";
+  import { codeActionProvidersFor, renameProvidersFor, symbolProvidersFor, wordAround, wordOccurrences } from "$lib/engine/providers";
   import { indentOverride } from "$lib/indent";
   import { base64ToBlob, imageMediaType } from "$lib/images";
   import { ensureLspEvents, onLspDiagnostics } from "$lib/lspEvents";
@@ -233,7 +245,7 @@
   let pickerPlaceholder = $state("Type a command");
   let pickerQuery = $state<((query: string) => void) | null>(null);
   let historyOpen = $state(false);
-  let nameRequest = $state<null | { kind: "file" | "dir" | "rename" | "duplicate" | "symbol" | "branch"; path?: string }>(null);
+  let nameRequest = $state<null | { kind: "file" | "dir" | "rename" | "duplicate" | "symbol" | "branch" | "local"; path?: string; ranges?: { from: number; to: number }[] }>(null);
   let creatingEntry = $derived(
     nameRequest && (nameRequest.kind === "file" || nameRequest.kind === "dir") && (nameRequest.path ?? rootPath)
       ? { parent: (nameRequest.path ?? rootPath) as string, kind: nameRequest.kind }
@@ -250,9 +262,10 @@
   let themeRevision = $state(0);
   let activeTheme = $state<ThemeColors>(oneDarkTheme);
   let acceptSessionWrites = $state(false);
+  let sessionReady = $state(false);
   let gitFiles = $state<Record<string, GitStatus>>({});
   let gitChanges = $state<GitChange[]>([]);
-  let sidebarMode = $state<"files" | "changes" | "outline" | "debug">("files");
+  let sidebarMode = $state<"files" | "changes" | "outline" | "debug" | "extensions">("files");
   let bottomMode = $state<"terminal" | "output">("terminal");
   let debugPoints = $state<DebugPoint[]>([]);
   let debugStatus = $state<"idle" | "running" | "paused">("idle");
@@ -280,7 +293,7 @@
   let fileList: string[] | null = null;
   let workspaceSymbolTimer: ReturnType<typeof setTimeout> | undefined;
   let blameTimer: ReturnType<typeof setTimeout> | undefined;
-  const views = new Map<string, EditorView>();
+  const views = new Map<string, EngineView>();
   let editorConfig = $state<EditorConfig | null>(null);
   let diagnostics = $state<Record<string, { path: string; items: LspDiagnostic[] }>>({});
   let missingServers = $state<Record<string, boolean>>({});
@@ -327,21 +340,28 @@
   const stickyLines = $derived.by(() => {
     if (!active || active.imageUrl) return [];
     const lines = active.content.split(/\r?\n/);
-    return editorCrumbs
-      .filter((crumb) => crumb.line < firstVisibleLine)
-      .slice(-3)
-      .map((crumb) => ({ line: crumb.line, text: lines[crumb.line - 1] ?? "" }));
+    const seen = new Set<number>();
+    const above = editorCrumbs.filter((crumb) => {
+      if (crumb.line >= firstVisibleLine || seen.has(crumb.line)) return false;
+      seen.add(crumb.line);
+      return true;
+    });
+    return above.slice(-3).map((crumb) => ({ line: crumb.line, text: lines[crumb.line - 1] ?? "" }));
   });
   let resolvedBindings = $derived(resolveBindings(settings.keybindings, extensionBindings));
-  let editorKeymap = $derived(bindingKeymap(resolvedBindings));
   let commands = $state(listCommands());
   let recentFileItems = $derived(recentFiles.map((path) => ({ path, label: fileName(path) })));
   let recentFolderItems = $derived(recentFolders.map((path) => ({ path, label: fileName(path) })));
   let effectiveIndent = $derived(indentOverride(settings, editorConfig));
   const noDiagnostics: LspDiagnostic[] = [];
-  let activeDiagnostics = $derived(focusedPath ? (diagnostics[pathKey(focusedPath)]?.items ?? noDiagnostics) : noDiagnostics);
-  function fileDiagnostics(path: string): LspDiagnostic[] {
+  function shownDiagnostics(path: string): LspDiagnostic[] {
+    const tab = tabs.find((item) => pathKey(item.path) === pathKey(path));
+    if (tab && !lspLanguage(tab.languageId)) return noDiagnostics;
     return diagnostics[pathKey(path)]?.items ?? noDiagnostics;
+  }
+  let activeDiagnostics = $derived(focusedPath ? shownDiagnostics(focusedPath) : noDiagnostics);
+  function fileDiagnostics(path: string): LspDiagnostic[] {
+    return shownDiagnostics(path);
   }
   let problemItems = $derived(
     focusedPath ? activeDiagnostics.map((diagnostic) => ({ path: focusedPath, diagnostic })) : [],
@@ -449,17 +469,37 @@
     }
   }
 
-  const languageExtensions = new Map<string, Extension>();
-  const plainTextLanguage: Extension = [];
+  function detectedLanguage(content: string): { id: string; name: string } | null {
+    const id = detectLanguage(content);
+    if (!id) return null;
+    const known = languageById(id);
+    return { id, name: known?.name ?? id };
+  }
 
-  function languageExtension(path: string): Extension {
-    const language = languageForPath(path);
-    if (!language) return plainTextLanguage;
-    const cached = languageExtensions.get(language.id);
-    if (cached) return cached;
-    const loaded = language.load();
-    languageExtensions.set(language.id, loaded);
-    return loaded;
+  function assignLanguage(tab: Tab, nextId: string, nextName: string) {
+    if (tab.languageId === nextId && tab.languageName === nextName) return;
+    const previous = tab.languageId;
+    if (previous !== nextId && lspLanguage(previous) && documentVersions.has(tab.path)) {
+      void syncDocument({ path: tab.path, languageId: previous, content: tab.content }, "close");
+    }
+    tab.languageId = nextId;
+    tab.languageName = nextName;
+    if (previous === nextId) return;
+    const key = pathKey(tab.path);
+    if (diagnostics[key]) {
+      const next = { ...diagnostics };
+      delete next[key];
+      diagnostics = next;
+    }
+    noticeLanguage(nextId);
+  }
+
+  function alignTab(tab: Tab) {
+    if (tab.imageUrl) return;
+    const fromPath = languageForPath(tab.path);
+    if (!fromPath || tab.languageId === fromPath.id) return;
+    assignLanguage(tab, fromPath.id, fromPath.name);
+    if (lspLanguage(tab.languageId)) void syncDocument(tab, "open");
   }
 
   function textAfterOpen(path: string, languageId: string | null, content: string) {
@@ -816,14 +856,16 @@
     }
     const existing = tabs.find((tab) => tab.path === path);
     if (existing) {
+      alignTab(existing);
       selectTab(path);
       return;
     }
     try {
       const readOnly = await fileIsReadOnly(path);
       const disk = await readFile(path);
-      const language = languageForPath(path);
-      const content = textAfterOpen(path, language?.id ?? null, disk);
+      const fromPath = languageForPath(path);
+      const content = textAfterOpen(path, fromPath?.id ?? null, disk);
+      const language = fromPath ?? detectedLanguage(content);
       tabs = [
         ...tabs,
         {
@@ -841,6 +883,7 @@
         },
       ];
       assignFocused(path);
+      noticeLanguage(language?.id ?? "plaintext");
       bump(path, "start");
       void rememberStamp(path);
       void syncDocument(tabs.find((tab) => tab.path === path)!, "open");
@@ -895,6 +938,14 @@
     if (index === -1 || tabs[index].content === next) return;
     const current = tabs[index];
     current.content = next;
+    const fromPath = languageForPath(current.path);
+    if (fromPath) {
+      if (current.languageId !== fromPath.id) assignLanguage(current, fromPath.id, fromPath.name);
+    } else {
+      const detected = detectedLanguage(next);
+      const nextId = detected?.id ?? "plaintext";
+      if (current.languageId !== nextId) assignLanguage(current, nextId, detected?.name ?? "Plain Text");
+    }
     if (settings.autoSave && !current.readOnly && !current.imageUrl) {
       clearTimeout(autoSaveTimer);
       autoSaveTimer = setTimeout(() => {
@@ -907,7 +958,7 @@
     if (!language) return;
     clearTimeout(changeTimer);
     changeTimer = setTimeout(() => {
-      void syncDocument(current, "change");
+      void syncDocument(current, documentVersions.has(current.path) ? "change" : "open");
     }, 300);
   }
 
@@ -924,6 +975,13 @@
     firstVisibleLine = firstVisible;
     clearTimeout(blameTimer);
     blameTimer = setTimeout(() => void loadBlame(path, line), 200);
+  }
+
+  function formatTypedLine(languageId: string, line: string, previous: string) {
+    if (!settings.formatOnType) return null;
+    const formatter = formatterFor(languageId);
+    if (!formatter?.formatLine) return null;
+    return formatter.formatLine(line, previous);
   }
 
   async function saveTab(tab: Tab) {
@@ -1018,6 +1076,12 @@
   }
 
   async function runCommand(id: string) {
+    if (!commandById(id)) {
+      const started = await activateForCommand(id);
+      adoptExtensions(started);
+      const failed = started.find((item) => item.error);
+      if (failed?.error) report(failed.error, true);
+    }
     const command = commandById(id);
     if (!command) return;
     const tab = tabs.find((item) => item.path === focusedPath) ?? null;
@@ -1097,7 +1161,7 @@
       { id: "preferences.settings", title: "Settings", run: () => (settingsOpen = true) },
       { id: "preferences.extensions", title: "Extensions", run: () => void showExtensions() },
     ];
-    const extra = listCommands()
+    const extra = [...listCommands(), ...advertisedCommands().filter((command) => !listCommands().some((item) => item.id === command.id))]
       .filter((command) => command.id !== "editor.save" && command.id !== "editor.format")
       .map((command) => ({
         id: command.id,
@@ -1114,16 +1178,34 @@
     paletteOpen = true;
   }
 
+  function adoptExtensions(started: LoadedExtension[]) {
+    if (started.length === 0) return;
+    installed = installed.map((item) => started.find((next) => next.id === item.id) ?? item);
+    extensionBindings = installed.filter((item) => item.enabled).flatMap((item) => item.keybindings);
+    commands = listCommands();
+    themeRevision += 1;
+  }
+
   async function refreshExtensions() {
+    const denials = loadDenials();
+    try {
+      await setExtensionDenials(denials);
+    } catch {
+      /* The editor still enforces the saved choice when the extension calls the API. */
+    }
     const loaded = await activateInstalledExtensions({
       list: listExtensions,
       read: readExtensionFile,
       disabled: loadDisabledExtensions(),
+      denials,
+      readWorkspace: readExtensionWorkspace,
+      writeWorkspace: writeExtensionWorkspace,
     });
     installed = loaded.filter((item) => item.id !== "extensions" || item.error);
     extensionBindings = loaded.filter((item) => item.enabled).flatMap((item) => item.keybindings);
     themeRevision += 1;
     commands = listCommands();
+    for (const tab of tabs) alignTab(tab);
     const warnings = loaded.map((item) => item.error).filter(Boolean);
     extensionMessage = warnings.join(" ");
     if (warnings.length > 0) report(warnings.join(" "), true);
@@ -1137,13 +1219,47 @@
   async function addExtension() {
     const selected = await open({ directory: true, multiple: false, title: "Add extension" });
     if (typeof selected !== "string") return;
+    await installChosenExtension(selected, "Extension added");
+  }
+
+  async function installPackage() {
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: "Install extension package",
+      filters: [{ name: "Zip archive", extensions: ["zip", "quark-extension"] }],
+    });
+    if (typeof selected !== "string") return;
+    await installChosenExtension(selected, "Extension installed");
+  }
+
+  async function installChosenExtension(selected: string, success: string) {
     try {
       await installExtension(selected);
       await refreshExtensions();
-      extensionMessage = "Extension added";
+      extensionMessage = success;
     } catch (error) {
       extensionMessage = errorMessage(error);
     }
+  }
+
+  function noticeLanguage(languageId: string) {
+    void activateForLanguage(languageId).then((started) => adoptExtensions(started));
+  }
+
+  async function changeExtensionPermission(id: string, permission: string, denied: boolean) {
+    setPermissionDenied(id, permission, denied);
+    await refreshExtensions();
+  }
+
+  async function installFromMarketplace(id: string) {
+    await marketplaceInstall(id);
+    await refreshExtensions();
+  }
+
+  async function removeFromMarketplace(id: string) {
+    await removeInstalledExtension(id);
+    await refreshExtensions();
   }
 
   async function removeExtension(id: string) {
@@ -1156,10 +1272,37 @@
     }
   }
 
+  async function readRestoredTab(item: { path: string; cursor: number; scrollTop: number; dirtyContent: string | null }): Promise<Tab | null> {
+    try {
+      if (!(rootPath && isInside(rootPath, item.path))) await allowFile(item.path);
+      if (imageMediaType(item.path)) {
+        return imageTab(item.path, await loadImageUrl(item.path), item.cursor, item.scrollTop);
+      }
+      const [readOnly, disk] = await Promise.all([fileIsReadOnly(item.path), readFile(item.path)]);
+      const fromPath = languageForPath(item.path);
+      return {
+        path: item.path,
+        name: fileName(item.path),
+        content: item.dirtyContent ?? disk,
+        savedContent: disk,
+        languageId: fromPath?.id ?? "plaintext",
+        languageName: fromPath?.name ?? "Plain Text",
+        cursor: item.cursor,
+        scrollTop: item.scrollTop,
+        revision: 1,
+        imageUrl: null,
+        readOnly,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async function restoreSession() {
     const session = loadSession();
     recentFiles = session.recentFiles;
     recentFolders = session.recentFolders;
+    const extensionsReady = refreshExtensions();
     if (session.workspace) {
       try {
         rootEntries = await setWorkspace(session.workspace);
@@ -1169,47 +1312,50 @@
         rootPath = null;
       }
     }
-    const opened: Tab[] = [];
-    for (const item of session.tabs) {
-      try {
-        if (!(rootPath && isInside(rootPath, item.path))) await allowFile(item.path);
-        if (imageMediaType(item.path)) {
-          opened.push(imageTab(item.path, await loadImageUrl(item.path), item.cursor, item.scrollTop));
-          continue;
-        }
-        const readOnly = await fileIsReadOnly(item.path);
-        const disk = await readFile(item.path);
-        const language = languageForPath(item.path);
-        opened.push({
-          path: item.path,
-          name: fileName(item.path),
-          content: textAfterOpen(item.path, language?.id ?? null, item.dirtyContent ?? disk),
-          savedContent: disk,
-          languageId: language?.id ?? "plaintext",
-          languageName: language?.name ?? "Plain Text",
-          cursor: item.cursor,
-          scrollTop: item.scrollTop,
-          revision: 1,
-          imageUrl: null,
-          readOnly,
-        });
-      } catch {
-        continue;
-      }
+    const pending = Promise.all(session.tabs.map((item) => readRestoredTab(item)));
+    try {
+      await extensionsReady;
+    } catch {
+      /* A broken extension still leaves the last files to open. */
     }
+    const loaded = await pending;
+    const opened = loaded.filter((tab): tab is Tab => tab !== null).map((tab) => {
+      if (tab.imageUrl) return tab;
+      const fromPath = languageForPath(tab.path);
+      const content = textAfterOpen(tab.path, fromPath?.id ?? null, tab.content);
+      const language = fromPath ?? detectedLanguage(content);
+      return {
+        ...tab,
+        content,
+        languageId: language?.id ?? "plaintext",
+        languageName: language?.name ?? "Plain Text",
+      };
+    });
     tabs = opened;
-    if (rootPath) {
-      await loadEditorConfig(rootPath);
-      await refreshGit();
-    }
-    for (const tab of opened) {
-      await rememberStamp(tab.path);
-      if (!tab.imageUrl) await syncDocument(tab, "open");
-    }
     const next = opened.find((tab) => tab.path === session.activePath) ?? opened[0];
     if (next) {
       activePath = next.path;
       bump(next.path, "restore");
+    }
+    if (rootPath) {
+      void loadEditorConfig(rootPath);
+      void refreshGit();
+    }
+    for (const tab of opened) {
+      void rememberStamp(tab.path);
+      if (tab.imageUrl) continue;
+      noticeLanguage(tab.languageId);
+      void syncDocument(tab, "open");
+    }
+  }
+
+  async function revealWindow() {
+    try {
+      const appWindow = getCurrentWindow();
+      await appWindow.show();
+      await appWindow.setFocus();
+    } catch {
+      /* A browser preview has no desktop window. */
     }
   }
 
@@ -1537,6 +1683,13 @@
     }
   }
 
+  async function flushDocument(path: string) {
+    clearTimeout(changeTimer);
+    const tab = tabs.find((item) => item.path === path);
+    if (!tab || tab.imageUrl) return;
+    await syncDocument(tab, documentVersions.has(tab.path) ? "change" : "open");
+  }
+
   async function syncDocument(tab: { path: string; languageId: string; content: string }, kind: "open" | "change" | "save" | "close") {
     if (!rootPath || !isInside(rootPath, tab.path)) return;
     const language = lspLanguage(tab.languageId);
@@ -1755,7 +1908,7 @@
     activePath = path;
   }
 
-  function bindView(path: string, view: EditorView) {
+  function bindView(path: string, view: EngineView) {
     for (const [key, existing] of views) {
       if (existing === view) views.delete(key);
     }
@@ -1889,18 +2042,40 @@
   }
 
   async function renameSymbol() {
-    const caret = caretPosition();
-    if (!caret) return;
-    const prepared = await lspRequest(caret.language, "textDocument/prepareRename", {
-      textDocument: { uri: pathToUri(caret.path) },
-      position: { line: caret.line, character: caret.character },
+    const view = focusedView();
+    if (!view || !active) return;
+    const head = view.state.selection.main.head;
+    const text = view.state.doc.toString();
+    for (const provider of renameProvidersFor(active.languageId)) {
+      const ranges = await provider.provide({ text, offset: head, languageId: active.languageId });
+      if (ranges && ranges.length > 0) {
+        nameError = "";
+        nameRequest = { kind: "local", path: text.slice(ranges[0].from, ranges[0].to), ranges };
+        return;
+      }
+    }
+    const language = lspLanguage(active.languageId);
+    if (!language) {
+      const word = wordAround(text, head);
+      const ranges = wordOccurrences(text, word.text);
+      if (ranges.length === 0) {
+        report("Cannot rename this symbol", true);
+        return;
+      }
+      nameError = "";
+      nameRequest = { kind: "local", path: word.text, ranges };
+      return;
+    }
+    const line = view.state.doc.lineAt(head);
+    const prepared = await lspRequest(language, "textDocument/prepareRename", {
+      textDocument: { uri: pathToUri(active.path) },
+      position: { line: line.number - 1, character: head - line.from },
     });
     if (!prepared) {
       report("Cannot rename this symbol", true);
       return;
     }
-    const view = focusedView();
-    const current = view ? view.state.sliceDoc(Math.min(caret.anchor, caret.head), Math.max(caret.anchor, caret.head)) : "";
+    const current = view.state.sliceDoc(Math.min(view.state.selection.main.anchor, head), Math.max(view.state.selection.main.anchor, head));
     nameError = "";
     nameRequest = { kind: "symbol", path: current || "symbol" };
   }
@@ -1918,8 +2093,34 @@
   }
 
   async function quickFix() {
+    const view = focusedView();
+    if (!view || !active) return;
+    const head = view.state.selection.main.head;
+    const anchor = view.state.selection.main.anchor;
+    const from = Math.min(anchor, head);
+    const to = Math.max(anchor, head);
+    const text = view.state.doc.toString();
+    const provided: { title: string; edits: { from: number; to: number; insert: string }[] }[] = [];
+    for (const provider of codeActionProvidersFor(active.languageId)) {
+      provided.push(...(await provider.provide({ text, from, to, languageId: active.languageId })));
+    }
+    if (provided.length > 0) {
+      paletteItems = provided.map((action, index) => ({
+        id: String(index),
+        title: action.title,
+        run: () => view.applyEdits(action.edits),
+      }));
+      pickerTitle = "Quick Fix";
+      pickerPlaceholder = "Fix";
+      pickerQuery = null;
+      paletteOpen = true;
+      return;
+    }
     const caret = caretPosition();
-    if (!caret) return;
+    if (!caret) {
+      report("No quick fixes", false);
+      return;
+    }
     const diagnosticsForFile = (diagnostics[pathKey(caret.path)]?.items ?? []).map((item) => ({
       range: {
         start: { line: item.line - 1, character: item.character },
@@ -2133,6 +2334,12 @@
     }
     if (request.kind === "symbol") {
       await finishRename(name);
+      return;
+    }
+    if (request.kind === "local" && request.ranges) {
+      const view = focusedView();
+      if (view) view.applyEdits(request.ranges.map((range) => ({ from: range.from, to: range.to, insert: name })));
+      nameRequest = null;
       return;
     }
     if ((request.kind === "rename" || request.kind === "duplicate") && request.path) {
@@ -2367,7 +2574,8 @@
     const startX = event.clientX;
     const startWidth = settings.sidebarWidth;
     const move = (ev: PointerEvent) => {
-      settings.sidebarWidth = clampSidebarWidth(startWidth + ev.clientX - startX);
+      const delta = settings.sidebarSide === "right" ? startX - ev.clientX : ev.clientX - startX;
+      settings.sidebarWidth = clampSidebarWidth(startWidth + delta);
     };
     const up = () => {
       window.removeEventListener("pointermove", move);
@@ -2511,9 +2719,27 @@
     const text = tab.content;
     const languageId = tab.languageId;
     outlineSymbols = outlineFromSource(text, languageId);
+    const symbolProviders = symbolProvidersFor(languageId);
     const language = lspLanguage(languageId);
-    if (!language) return;
     let cancelled = false;
+    if (symbolProviders.length > 0) {
+      void Promise.all(symbolProviders.map((provider) => provider.provide(text))).then((groups) => {
+        if (cancelled || focusedPath !== path) return;
+        const symbols = groups.flat().map((symbol) => ({
+          name: symbol.name,
+          line: symbol.line,
+          endLine: symbol.endLine ?? symbol.line,
+          depth: 0,
+          kind: symbol.kind,
+        }));
+        if (symbols.length > 0) outlineSymbols = symbols;
+      });
+    }
+    if (!language) {
+      return () => {
+        cancelled = true;
+      };
+    }
     const timer = window.setTimeout(() => {
       void lspRequest(language, "textDocument/documentSymbol", {
         textDocument: { uri: pathToUri(path) },
@@ -2710,9 +2936,13 @@
     });
     void ensureLspEvents();
     void (async () => {
-      await refreshExtensions();
-      await restoreSession();
-      acceptSessionWrites = true;
+      try {
+        await restoreSession();
+      } finally {
+        sessionReady = true;
+        acceptSessionWrites = true;
+        await revealWindow();
+      }
       if (settings.showTerminal) terminalApi?.open();
       void checkForUpdate(false);
       try {
@@ -2761,6 +2991,7 @@
     canCreate={rootPath !== null}
     showExplorer={settings.showExplorer}
     showTerminal={settings.showTerminal}
+    sidebarSide={settings.sidebarSide}
     commands={commands.map((command) => ({ id: command.id, title: command.title }))}
     recentFiles={recentFileItems}
     recentFolders={recentFolderItems}
@@ -2779,6 +3010,7 @@
     onFormat={() => void formatActive()}
     onToggleExplorer={() => updateSettings({ ...settings, showExplorer: !settings.showExplorer })}
     onToggleTerminal={() => updateSettings({ ...settings, showTerminal: !settings.showTerminal })}
+    onToggleSidebarSide={() => updateSettings({ ...settings, sidebarSide: settings.sidebarSide === "right" ? "left" : "right" })}
     showMinimap={settings.minimap}
     onFindInFiles={() => (findOpen = true)}
     onShowChanges={() => void showChanges()}
@@ -2802,9 +3034,9 @@
 
   <div
     class="workspace"
-    style:grid-template-columns={settings.showExplorer
-      ? `${settings.sidebarWidth}px 4px minmax(0, 1fr)`
-      : "minmax(0, 1fr)"}
+    class:sidebar-right={settings.sidebarSide === "right"}
+    class:explorer-hidden={!settings.showExplorer}
+    style:--sidebar-width={`${settings.sidebarWidth}px`}
   >
     {#if settings.showExplorer}
       <aside
@@ -2843,6 +3075,7 @@
           <button type="button" aria-pressed={sidebarMode === "changes"} onclick={() => (sidebarMode = "changes")}><GitBranch size={14} /> Changes</button>
           <button type="button" aria-pressed={sidebarMode === "outline"} onclick={() => (sidebarMode = "outline")}><ListTree size={14} /> Outline</button>
           <button type="button" aria-pressed={sidebarMode === "debug"} onclick={() => (sidebarMode = "debug")}><Bug size={14} /> Debug</button>
+          <button type="button" aria-pressed={sidebarMode === "extensions"} onclick={() => (sidebarMode = "extensions")}><Puzzle size={14} /> Extensions</button>
         </div>
         {#if sidebarMode === "files"}
           <div class="side-title">
@@ -2935,6 +3168,12 @@
               onStepOut={() => void stepDebugging("out")}
               onSelectFrame={(frame) => void showDebugFrame(frame)}
             />
+          {:else if sidebarMode === "extensions"}
+            <MarketplacePanel
+              installed={installed.map((item) => ({ id: item.id, version: item.version }))}
+              onInstall={installFromMarketplace}
+              onRemove={removeFromMarketplace}
+            />
           {:else if sidebarMode === "outline"}
             <Outline
               symbols={outlineSymbols}
@@ -3006,7 +3245,7 @@
           <div class="editor-meta">
             {#if stickyLines.length > 0}
               <div class="sticky-lines">
-                {#each stickyLines as line (line.line)}
+                {#each stickyLines as line, index (`${line.line}:${index}`)}
                   <button type="button" onclick={() => jumpToLine(line.line)}>{line.text}</button>
                 {/each}
               </div>
@@ -3040,10 +3279,10 @@
             <EditorPane
               path={primaryTab.path}
               content={primaryTab.content}
-              language={languageExtension(primaryTab.path)}
               languageId={primaryTab.languageId}
+              tokenizer={languageForPath(primaryTab.path)?.tokenizer ?? null}
               serverLanguage={lspLanguage(primaryTab.languageId)}
-              keymap={editorKeymap}
+              bindings={resolvedBindings}
               blame={focusedPath === primaryTab.path ? blameText : ""}
               focused={focusedPane === "primary"}
               syncKey={primaryTab.revision}
@@ -3067,12 +3306,14 @@
               stoppedLine={stoppedLineFor(primaryTab.path)}
               onToggleBreakpoint={(line) => toggleBreakpoint(primaryTab.path, line)}
               onchange={(value) => onEditorChange(primaryTab.path, value)}
+              onSync={() => flushDocument(primaryTab.path)}
+              formatLine={(line, previous) => formatTypedLine(primaryTab.languageId, line, previous)}
               onCursor={(head, scroll, line, column, first) => onEditorCursor(primaryTab.path, head, scroll, line, column, first)}
               onReady={(view) => bindView(primaryTab.path, view)}
               onFocus={() => (focusedPane = "primary")}
             />
           </div>
-        {:else}
+        {:else if sessionReady}
           <div class="welcome">
             <div class="welcome-card">
               <h2>Quark</h2>
@@ -3140,10 +3381,10 @@
             <EditorPane
               path={secondaryTab.path}
               content={secondaryTab.content}
-              language={languageExtension(secondaryTab.path)}
               languageId={secondaryTab.languageId}
+              tokenizer={languageForPath(secondaryTab.path)?.tokenizer ?? null}
               serverLanguage={lspLanguage(secondaryTab.languageId)}
-              keymap={editorKeymap}
+              bindings={resolvedBindings}
               blame={focusedPath === secondaryTab.path ? blameText : ""}
               focused={focusedPane === "secondary"}
               syncKey={secondaryTab.revision}
@@ -3167,6 +3408,8 @@
               stoppedLine={stoppedLineFor(secondaryTab.path)}
               onToggleBreakpoint={(line) => toggleBreakpoint(secondaryTab.path, line)}
               onchange={(value) => onEditorChange(secondaryTab.path, value)}
+              onSync={() => flushDocument(secondaryTab.path)}
+              formatLine={(line, previous) => formatTypedLine(secondaryTab.languageId, line, previous)}
               onCursor={(head, scroll, line, column, first) => onEditorCursor(secondaryTab.path, head, scroll, line, column, first)}
               onReady={(view) => bindView(secondaryTab.path, view)}
               onFocus={() => (focusedPane = "secondary")}
@@ -3280,6 +3523,8 @@
     selectedId={selectedExtension}
     onSelect={(id) => (selectedExtension = id)}
     onAdd={() => void addExtension()}
+    onInstallPackage={() => void installPackage()}
+    onPermission={(id, permission, denied) => void changeExtensionPermission(id, permission, denied)}
     onToggle={(id, enabled) => {
       setExtensionEnabled(id, enabled);
       void refreshExtensions();
@@ -3372,10 +3617,10 @@
   />
 {/if}
 
-{#if nameRequest && (nameRequest.kind === "duplicate" || nameRequest.kind === "symbol" || nameRequest.kind === "branch")}
+{#if nameRequest && (nameRequest.kind === "duplicate" || nameRequest.kind === "symbol" || nameRequest.kind === "local" || nameRequest.kind === "branch")}
   <NameDialog
     title={nameRequest.kind === "duplicate" ? "Duplicate" : nameRequest.kind === "branch" ? "New Branch" : "Rename Symbol"}
-    initial={nameRequest.kind === "symbol"
+    initial={(nameRequest.kind === "symbol" || nameRequest.kind === "local")
       ? nameRequest.path ?? ""
       : nameRequest.kind === "branch"
         ? ""

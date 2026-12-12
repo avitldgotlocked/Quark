@@ -5,6 +5,7 @@ mod git;
 mod history;
 mod live;
 mod lsp;
+mod marketplace;
 mod terminal;
 mod update;
 mod workspace;
@@ -12,6 +13,7 @@ mod workspace;
 use base64::Engine;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{AppHandle, Manager, State, Url, Webview};
 use extensions::InstalledExtension;
 use history::HistoryEntry;
@@ -692,6 +694,44 @@ fn install_extension(app: AppHandle, source: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn marketplace_search(query: String, page: u32) -> Result<serde_json::Value, String> {
+    marketplace::search_catalogue(&query, page)
+}
+
+#[tauri::command]
+fn marketplace_details(id: String) -> Result<serde_json::Value, String> {
+    marketplace::extension_details(&id)
+}
+
+#[tauri::command]
+fn marketplace_install(app: AppHandle, id: String) -> Result<String, String> {
+    let store = extensions::ExtensionStore::new(config_subdir(&app, "extensions")?);
+    marketplace::install_from_catalogue(&store, &id)
+}
+
+#[tauri::command]
+fn set_extension_denials(app: AppHandle, denials: serde_json::Value) -> Result<(), String> {
+    extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).set_denials(&denials)
+}
+
+#[tauri::command]
+fn extension_read_workspace(app: AppHandle, state: State<AppState>, id: String, path: String) -> Result<String, String> {
+    extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).require_permission(&id, "workspace.read")?;
+    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    workspace.read_confined(Path::new(&path))
+}
+
+#[tauri::command]
+fn extension_write_workspace(app: AppHandle, state: State<AppState>, id: String, path: String, contents: String) -> Result<(), String> {
+    extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).require_permission(&id, "workspace.write")?;
+    let result = {
+        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        workspace.write_confined(Path::new(&path), &contents)
+    };
+    changed(&state, result)
+}
+
+#[tauri::command]
 fn remove_extension(app: AppHandle, id: String) -> Result<(), String> {
     extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).remove(&id)
 }
@@ -797,6 +837,11 @@ pub fn run() {
                 if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png")) {
                     let _ = window.set_icon(icon);
                 }
+                let delayed = window.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(12));
+                    let _ = delayed.show();
+                });
             }
             Ok(())
         })
@@ -827,6 +872,12 @@ pub fn run() {
             list_extensions,
             read_extension_file,
             install_extension,
+            marketplace_search,
+            marketplace_details,
+            marketplace_install,
+            set_extension_denials,
+            extension_read_workspace,
+            extension_write_workspace,
             remove_extension,
             file_stamp,
             git_status,

@@ -8,6 +8,8 @@
     selectedId = null,
     onSelect,
     onAdd,
+    onInstallPackage,
+    onPermission,
     onToggle,
     onReload,
     onRemove,
@@ -18,6 +20,8 @@
     selectedId?: string | null;
     onSelect: (id: string) => void;
     onAdd: () => void;
+    onInstallPackage: () => void;
+    onPermission: (id: string, permission: string, denied: boolean) => void;
     onToggle: (id: string, enabled: boolean) => void;
     onReload: () => void;
     onRemove: (id: string) => void;
@@ -45,6 +49,7 @@
     </header>
     <div class="dialog-actions">
       <button type="button" class="primary" onclick={onAdd}>Add Extension</button>
+      <button type="button" onclick={onInstallPackage}>Install Package</button>
       <button type="button" onclick={onReload}>Reload</button>
     </div>
     <div class="extension-layout">
@@ -67,8 +72,21 @@
       {#if selected}
         <section class="extension-detail">
           <h3>{selected.name}</h3>
+          <p>{selected.publisher || selected.id}{selected.version ? ` · ${selected.version}` : ""}</p>
           <p>{selected.description || selected.id}</p>
+          {#if selected.categories.length > 0}<p>{selected.categories.join(", ")}</p>{/if}
           {#if selected.error}<p>{selected.error}</p>{/if}
+          {#if selected.permissions.length > 0}
+            <h4>Permissions</h4>
+            {#each selected.permissions as permission (permission)}
+              <p>
+                {permission}
+                <button type="button" onclick={() => onPermission(selected.id, permission, !selected.denied.includes(permission))}>
+                  {selected.denied.includes(permission) ? "Allow" : "Deny"}
+                </button>
+              </p>
+            {/each}
+          {/if}
           <div class="dialog-actions">
             <button type="button" onclick={() => onToggle(selected.id, !selected.enabled)}>
               {selected.enabled ? "Disable" : "Enable"}
@@ -88,6 +106,10 @@
             {#each selected.snippets as snippet (`${snippet.language}:${snippet.label}`)}
               <p>{snippet.language}: {snippet.label}</p>
             {/each}
+          {/if}
+          {#if selected.logs.length > 0}
+            <h4>Log</h4>
+            <pre class="log">{selected.logs.join("\n")}</pre>
           {/if}
           {#if selected.keybindings.length > 0}
             <h4>Keybindings</h4>
@@ -111,6 +133,14 @@
     grid-template-columns: minmax(180px, 240px) minmax(0, 1fr);
     gap: 12px;
     min-height: 240px;
+  }
+
+  .log {
+    max-height: 140px;
+    overflow: auto;
+    white-space: pre-wrap;
+    font-family: Consolas, monospace;
+    font-size: 12px;
   }
 
   .results button {

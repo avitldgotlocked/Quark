@@ -343,7 +343,7 @@ export function historyRead(path: string, id: string): Promise<string> {
   return invoke("history_read", { path, id });
 }
 
-export function listExtensions(): Promise<{ id: string; name: string }[]> {
+export function listExtensions(): Promise<{ id: string; name: string; path?: string; storagePath?: string; globalStoragePath?: string }[]> {
   return invoke("list_extensions");
 }
 
@@ -353,6 +353,57 @@ export function readExtensionFile(id: string, relative: string): Promise<string>
 
 export function installExtension(source: string): Promise<string> {
   return invoke("install_extension", { source });
+}
+
+export type MarketplaceItem = {
+  id: string;
+  name: string;
+  description: string;
+  publisher: string;
+  version: string;
+  engines: string;
+  categories: string[];
+  permissions: string[];
+  downloads: number;
+  updatedAt: string;
+  icon: string | null;
+};
+
+export type MarketplaceDetails = MarketplaceItem & {
+  releaseNotes: string;
+  sha256: string;
+  screenshots: string[];
+};
+
+export type MarketplacePage = {
+  page: number;
+  pageSize: number;
+  total: number;
+  extensions: MarketplaceItem[];
+};
+
+export function marketplaceSearch(query: string, page = 1): Promise<MarketplacePage> {
+  return invoke("marketplace_search", { query, page });
+}
+
+export function marketplaceDetails(id: string): Promise<MarketplaceDetails> {
+  return invoke("marketplace_details", { id });
+}
+
+export function marketplaceInstall(id: string): Promise<string> {
+  return invoke("marketplace_install", { id });
+}
+
+export function setExtensionDenials(denials: Record<string, string[]>): Promise<void> {
+  return invoke("set_extension_denials", { denials });
+}
+
+export function readExtensionWorkspace(id: string, path: string): Promise<string> {
+  return invoke("extension_read_workspace", { id, path });
+}
+
+export function writeExtensionWorkspace(id: string, path: string, contents: string): Promise<void> {
+  return invoke("extension_write_workspace", { id, path, contents });
 }
 
 export function removeInstalledExtension(id: string): Promise<void> {

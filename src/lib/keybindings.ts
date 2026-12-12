@@ -29,6 +29,7 @@ export const defaultBindings: Record<string, string> = {
   "edit.unfold": "Ctrl+Shift+]",
   "edit.foldAll": "Ctrl+Alt+[",
   "edit.unfoldAll": "Ctrl+Alt+]",
+  "edit.complete": "Ctrl+Space",
   "view.palette": "Ctrl+Shift+P",
 };
 
@@ -46,6 +47,7 @@ export const editorCommands = new Set([
   "edit.unfold",
   "edit.foldAll",
   "edit.unfoldAll",
+  "edit.complete",
 ]);
 
 const KEY_NAMES = /^(F\d{1,2}|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Enter|Escape|Tab|Backspace|Delete|Home|End|PageUp|PageDown|Space|[A-Za-z0-9.,/;'`\[\]\\=\-])$/;
@@ -88,16 +90,6 @@ export function eventChord(event: KeyboardEvent): string | null {
   return normalizeChord(
     [...(event.ctrlKey || event.metaKey ? ["Ctrl"] : []), ...(event.shiftKey ? ["Shift"] : []), ...(event.altKey ? ["Alt"] : []), key].join("+"),
   );
-}
-
-export function codeMirrorKey(chord: string): string {
-  return chord
-    .replace("Ctrl+", "Mod-")
-    .replace("Shift+", "Shift-")
-    .replace("Alt+", "Alt-")
-    .replaceAll("+", "-")
-    .replace(/-(Up|Down|Left|Right)$/, "-Arrow$1")
-    .replace(/-([A-Z])$/, (_, letter: string) => `-${letter.toLowerCase()}`);
 }
 
 export function resolveBindings(

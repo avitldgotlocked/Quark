@@ -1,8 +1,3 @@
-import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
-import { oneDark } from "@codemirror/theme-one-dark";
-import type { Extension } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
-import { tags } from "@lezer/highlight";
 import { isExtensionId } from "./ids";
 
 export type TerminalColors = {
@@ -191,64 +186,6 @@ export function applyTheme(theme: ThemeColors) {
     root.style.setProperty(key, value);
   }
   root.style.colorScheme = theme.dark ? "dark" : "light";
-}
-
-export function editorChrome(theme: ThemeColors): Extension {
-  const chrome = EditorView.theme(
-    {
-      "&": {
-        backgroundColor: theme.editorBackground,
-        color: theme.editorForeground,
-      },
-      ".cm-content": { caretColor: theme.accent },
-      ".cm-cursor, .cm-dropCursor": { borderLeftColor: theme.accent },
-      ".cm-gutters": {
-        backgroundColor: theme.gutter,
-        color: theme.muted,
-        borderRight: `1px solid ${theme.border}`,
-        userSelect: "none",
-      },
-      ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: theme.hover },
-      "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground":
-        {
-          backgroundColor: theme.selection,
-        },
-      ".cm-panels": {
-        backgroundColor: theme.panel,
-        color: theme.foreground,
-      },
-      ".cm-searchMatch": { backgroundColor: theme.selection },
-      ".cm-searchMatch-selected": { backgroundColor: theme.accent },
-    },
-    { dark: theme.dark },
-  );
-  if (theme.id === "one-dark") return [oneDark, chrome];
-  if (theme.id === "light") return chrome;
-  return [syntaxHighlighting(extensionHighlight(theme)), chrome];
-}
-
-function extensionHighlight(theme: ThemeColors) {
-  return HighlightStyle.define([
-    { tag: tags.keyword, color: theme.accent },
-    { tag: [tags.string, tags.special(tags.string), tags.regexp, tags.inserted], color: theme.dirty },
-    {
-      tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment, tags.meta],
-      color: theme.muted,
-      fontStyle: "italic",
-    },
-    { tag: [tags.function(tags.variableName), tags.labelName, tags.link], color: theme.accent },
-    { tag: [tags.className, tags.typeName, tags.number, tags.atom, tags.bool], color: theme.dirty },
-    { tag: [tags.operator, tags.operatorKeyword], color: theme.accent },
-    {
-      tag: [tags.name, tags.propertyName, tags.variableName, tags.definition(tags.name)],
-      color: theme.editorForeground,
-    },
-    { tag: tags.invalid, color: theme.error },
-    { tag: tags.strong, fontWeight: "bold" },
-    { tag: tags.emphasis, fontStyle: "italic" },
-    { tag: tags.strikethrough, textDecoration: "line-through" },
-    { tag: tags.heading, fontWeight: "bold", color: theme.accent },
-  ]);
 }
 
 export function terminalColors(theme: ThemeColors) {

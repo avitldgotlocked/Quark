@@ -1,4 +1,4 @@
-import type { Extension } from "@codemirror/state";
+import type { Tokenizer } from "$lib/engine/stream";
 import type { ThemeColors } from "$lib/theme";
 
 /**
@@ -8,7 +8,7 @@ import type { ThemeColors } from "$lib/theme";
  *
  * registerExtension({
  *   id: "my-lang",
- *   languages: [{ id: "toml", name: "TOML", extensions: ["toml"], load: () => toml() }],
+ *   languages: [{ id: "toml", name: "TOML", extensions: ["toml"], tokenizer: null }],
  * });
  */
 export type CommandContext = {
@@ -23,12 +23,13 @@ export type LanguageContribution = {
   name: string;
   extensions: string[];
   filenames?: string[];
-  load: () => Extension;
+  tokenizer: Tokenizer | null;
 };
 
 export type FormatterContribution = {
   languageId: string;
   format: (source: string) => Promise<string>;
+  formatLine?: (line: string, previous: string) => string | Promise<string>;
 };
 
 export type CommandContribution = {
@@ -49,6 +50,11 @@ export type EditorRegistry = {
   register: (extension: EditorExtension) => void;
   unregister: (id: string) => void;
   languageForPath: (path: string) => LanguageContribution | null;
+  languageById: (id: string) => LanguageContribution | null;
+  removeCommand: (extensionId: string, commandId: string) => void;
+  removeFormatter: (extensionId: string, languageId: string) => void;
+  removeLanguage: (extensionId: string, languageId: string) => void;
+  removeTheme: (extensionId: string, themeId: string) => void;
   formatterFor: (languageId: string) => FormatterContribution | null;
   listCommands: () => CommandContribution[];
   commandById: (id: string) => CommandContribution | null;
@@ -59,17 +65,20 @@ export type EditorRegistry = {
 export function createRegistry(): EditorRegistry {
   const extensions = new Map<string, EditorExtension>();
   let languagesByExt = new Map<string, LanguageContribution>();
+  let languagesById = new Map<string, LanguageContribution>();
   let formattersByLang = new Map<string, FormatterContribution>();
   let commandsById = new Map<string, CommandContribution>();
   let themesById = new Map<string, ThemeColors>();
 
   function rebuild() {
     languagesByExt = new Map();
+    languagesById = new Map();
     formattersByLang = new Map();
     commandsById = new Map();
     themesById = new Map();
     for (const extension of extensions.values()) {
       for (const language of extension.languages ?? []) {
+        languagesById.set(language.id, language);
         for (const fileExt of language.extensions) {
           languagesByExt.set(fileExt.toLowerCase().replace(/^\./, ""), language);
         }
@@ -110,6 +119,30 @@ export function createRegistry(): EditorRegistry {
       extensions.delete(id);
       rebuild();
     },
+    removeCommand(extensionId, commandId) {
+      edit(extensions, extensionId, (extension) => {
+        extension.commands = (extension.commands ?? []).filter((command) => command.id !== commandId);
+      });
+      rebuild();
+    },
+    removeFormatter(extensionId, languageId) {
+      edit(extensions, extensionId, (extension) => {
+        extension.formatters = (extension.formatters ?? []).filter((formatter) => formatter.languageId !== languageId);
+      });
+      rebuild();
+    },
+    removeLanguage(extensionId, languageId) {
+      edit(extensions, extensionId, (extension) => {
+        extension.languages = (extension.languages ?? []).filter((language) => language.id !== languageId);
+      });
+      rebuild();
+    },
+    removeTheme(extensionId, themeId) {
+      edit(extensions, extensionId, (extension) => {
+        extension.themes = (extension.themes ?? []).filter((theme) => theme.id !== themeId);
+      });
+      rebuild();
+    },
     languageForPath(path) {
       const base = path.split(/[/\\]/).pop() ?? path;
       const named = languagesByExt.get(`name:${base.toLowerCase()}`);
@@ -117,6 +150,9 @@ export function createRegistry(): EditorRegistry {
       const dot = base.lastIndexOf(".");
       if (dot <= 0) return null;
       return languagesByExt.get(base.slice(dot + 1).toLowerCase()) ?? null;
+    },
+    languageById(id) {
+      return languagesById.get(id) ?? null;
     },
     formatterFor(languageId) {
       return formattersByLang.get(languageId) ?? null;
@@ -144,6 +180,36 @@ export function registerExtension(extension: EditorExtension) {
 
 export function languageForPath(path: string) {
   return shared.languageForPath(path);
+}
+
+export function languageById(id: string) {
+  return shared.languageById(id);
+}
+
+export function removeCommand(extensionId: string, commandId: string) {
+  shared.removeCommand(extensionId, commandId);
+}
+
+export function removeFormatter(extensionId: string, languageId: string) {
+  shared.removeFormatter(extensionId, languageId);
+}
+
+export function removeLanguage(extensionId: string, languageId: string) {
+  shared.removeLanguage(extensionId, languageId);
+}
+
+export function removeTheme(extensionId: string, themeId: string) {
+  shared.removeTheme(extensionId, themeId);
+}
+
+function edit(
+  extensions: Map<string, EditorExtension>,
+  id: string,
+  change: (extension: EditorExtension) => void,
+) {
+  const existing = extensions.get(id);
+  if (!existing) return;
+  change(existing);
 }
 
 export function formatterFor(languageId: string) {

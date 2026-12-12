@@ -45,6 +45,7 @@
     canCreate,
     showExplorer,
     showTerminal,
+    sidebarSide,
     commands,
     recentFiles,
     recentFolders,
@@ -61,6 +62,7 @@
     onFormat,
     onToggleExplorer,
     onToggleTerminal,
+    onToggleSidebarSide,
     showMinimap,
     onFindInFiles,
     onShowChanges,
@@ -85,6 +87,7 @@
     canCreate: boolean;
     showExplorer: boolean;
     showTerminal: boolean;
+    sidebarSide: "left" | "right";
     commands: CommandItem[];
     recentFiles: RecentItem[];
     recentFolders: RecentItem[];
@@ -101,6 +104,7 @@
     onFormat: () => void;
     onToggleExplorer: () => void;
     onToggleTerminal: () => void;
+    onToggleSidebarSide: () => void;
     showMinimap: boolean;
     onFindInFiles: () => void;
     onShowChanges: () => void;
@@ -259,6 +263,10 @@
         <button type="button" role="menuitemcheckbox" aria-checked={showTerminal} onclick={() => choose(onToggleTerminal)}>
           <SquareTerminal size={15} /> Terminal
           {#if showTerminal}<Check size={14} />{/if}
+        </button>
+        <button type="button" role="menuitemcheckbox" aria-checked={sidebarSide === "right"} onclick={() => choose(onToggleSidebarSide)}>
+          <PanelLeft size={15} /> Side Bar on the Right
+          {#if sidebarSide === "right"}<Check size={14} />{/if}
         </button>
         <button type="button" role="menuitem" disabled={!canCreate} onclick={() => choose(onFindInFiles)}>
           <Search size={15} /> Find in Files

@@ -9,6 +9,8 @@
     "dialog:allow-open",
     "dialog:allow-message",
     "core:window:allow-destroy",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
     "allow-workspace-commands",
     "allow-update-commands"
   ]

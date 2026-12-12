@@ -6,7 +6,7 @@ Quark is a lightweight and extensible code editor.
 
 ## Features
 - Syntax highlighting for 49 supported languages
-- Can load custom extensions and themes
+- Can install extensions and themes
 - Live server for HTML
 - Live Markdown preview
 - Git integration
@@ -97,4 +97,6 @@ Diagnostics, completion, hover, and go to definition use the language server for
 
 ## Extensions
 
-[EXTENSIONS.md](EXTENSIONS.md) explains how to create and install an extension for Quark.
+Extensions can be installed from the Extensions tab in the sidebar.
+
+To learn how to create extensions, visit the [docs](https://quarkcode.xyz/docs).

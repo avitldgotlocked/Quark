@@ -127,13 +127,23 @@ impl Workspace {
         list_directory(&resolved)
     }
 
-    pub fn read(&self, path: &Path) -> Result<String, String> {
-        let resolved = self.resolve_access(path)?;
-        let metadata = fs::metadata(&resolved).map_err(|err| err.to_string())?;
-        if metadata.len() > MAX_OPEN_BYTES {
-            return Err("File is larger than 8 MB".to_string());
+    pub fn read_confined(&self, path: &Path) -> Result<String, String> {
+        let root = self.root()?;
+        let resolved = resolve_in_workspace(root, path)?;
+        read_limited(&resolved)
+    }
+
+    pub fn write_confined(&self, path: &Path, contents: &str) -> Result<(), String> {
+        let root = self.root()?;
+        let resolved = resolve_in_workspace(root, path)?;
+        if resolved.is_dir() {
+            return Err("That path is a folder.".into());
         }
-        fs::read_to_string(&resolved).map_err(|err| err.to_string())
+        fs::write(&resolved, contents).map_err(|err| err.to_string())
+    }
+
+    pub fn read(&self, path: &Path) -> Result<String, String> {
+        read_limited(&self.resolve_access(path)?)
     }
 
     pub fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, String> {
@@ -397,6 +407,14 @@ fn same_path(left: &Path, right: &Path) -> bool {
             .to_lowercase()
     };
     normalize(left) == normalize(right)
+}
+
+fn read_limited(path: &Path) -> Result<String, String> {
+    let metadata = fs::metadata(path).map_err(|err| err.to_string())?;
+    if metadata.len() > MAX_OPEN_BYTES {
+        return Err("File is larger than 8 MB".to_string());
+    }
+    fs::read_to_string(path).map_err(|err| err.to_string())
 }
 
 pub fn resolve_in_workspace(root: &Path, requested: &Path) -> Result<PathBuf, String> {

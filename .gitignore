@@ -9,6 +9,7 @@ node_modules
 .vite
 
 /finished-builds
+/finished-extensions
 
 /src-tauri/target
 /src-tauri/gen/schemas
