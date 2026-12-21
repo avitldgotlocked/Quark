@@ -82,25 +82,10 @@
 </div>
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 40;
-    display: grid;
-    place-items: center;
-    background: rgba(0, 0, 0, 0.45);
-  }
 
   .dialog {
     width: min(380px, calc(100vw - 32px));
-    display: flex;
-    flex-direction: column;
     gap: 12px;
-    padding: 16px;
-    background: var(--panel);
-    color: var(--fg);
-    border: 1px solid var(--border);
-    border-radius: 8px;
   }
 
   header,
@@ -166,7 +151,7 @@
     border: 1px solid var(--border);
     background: var(--hover);
     color: inherit;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     padding: 6px 8px;
   }
 

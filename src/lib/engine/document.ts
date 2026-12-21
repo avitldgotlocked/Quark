@@ -48,7 +48,9 @@ export class Document {
   private added = "";
   private pieces: Piece[] = [];
   private starts: number[] = [0];
+  private cached: string | null = null;
   length = 0;
+  version = 0;
 
   constructor(text = "") {
     this.original = text;
@@ -73,7 +75,8 @@ export class Document {
   }
 
   toString(): string {
-    return this.slice(0, this.length);
+    this.cached ??= this.slice(0, this.length);
+    return this.cached;
   }
 
   slice(from: number, to: number): string {
@@ -141,7 +144,10 @@ export class Document {
     }
     insertPiece();
     this.pieces = next.filter((piece) => piece.length > 0);
-    this.reindex();
+    this.shiftStarts(start, end, text);
+    this.length += text.length - (end - start);
+    this.cached = null;
+    this.version += 1;
     if (this.pieces.length > 400) this.compact();
   }
 
@@ -168,6 +174,26 @@ export class Document {
     return source === ORIGINAL ? this.original : this.added;
   }
 
+  private shiftStarts(start: number, end: number, text: string) {
+    const delta = text.length - (end - start);
+    let low = 0;
+    let high = this.starts.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if ((this.starts[mid] ?? 0) <= start) low = mid + 1;
+      else high = mid;
+    }
+    let skip = low;
+    while (skip < this.starts.length && (this.starts[skip] ?? 0) <= end) skip += 1;
+    const added: number[] = [];
+    for (let index = text.indexOf("\n"); index >= 0; index = text.indexOf("\n", index + 1)) added.push(start + index + 1);
+    const tail = this.starts.slice(skip);
+    for (let index = 0; index < tail.length; index += 1) tail[index] = (tail[index] ?? 0) + delta;
+    this.starts.length = low;
+    for (const value of added) this.starts.push(value);
+    for (const value of tail) this.starts.push(value);
+  }
+
   private reindex() {
     const starts = [0];
     let offset = 0;
@@ -188,6 +214,7 @@ export class Document {
         ? [{ source: ORIGINAL, start: 0, length: text.length, breaks: lineBreaks(text, 0, text.length) }]
         : [];
     this.reindex();
+    this.cached = text;
   }
 }
 

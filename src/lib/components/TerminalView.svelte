@@ -85,7 +85,15 @@
       term?.write("\r\n[process exited]\r\n");
     });
     refit();
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(refit);
+    });
+    observer.observe(host);
     return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
       unsubscribe();
       unsubscribeExit();
       term?.dispose();
@@ -111,14 +119,24 @@
   });
 </script>
 
-<div class="term-host" class:hidden={!active} bind:this={host}></div>
+<div class="term-host" class:hidden={!active}>
+  <div class="term-mount" style:background={theme.terminal.background} bind:this={host}></div>
+</div>
 
 <style>
   .term-host {
+    display: flex;
     flex: 1;
     min-height: 0;
     min-width: 0;
     padding: 4px 8px 8px;
+  }
+
+  .term-mount {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
   }
 
   .hidden {
@@ -127,5 +145,9 @@
 
   .term-host :global(.xterm) {
     height: 100%;
+  }
+
+  .term-mount :global(.xterm-viewport) {
+    background-color: transparent !important;
   }
 </style>

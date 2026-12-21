@@ -43,6 +43,10 @@ fn touch_live(state: &AppState) {
     }
 }
 
+fn snapshot(state: &AppState) -> Result<Workspace, String> {
+    Ok(state.workspace.lock().map_err(|err| err.to_string())?.clone())
+}
+
 fn changed<T>(state: &AppState, result: Result<T, String>) -> Result<T, String> {
     if result.is_ok() {
         touch_live(state);
@@ -50,7 +54,7 @@ fn changed<T>(state: &AppState, result: Result<T, String>) -> Result<T, String> 
     result
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_workspace(state: State<AppState>, path: String) -> Result<Vec<DirEntry>, String> {
     stop_live(&state);
     let entries = {
@@ -90,20 +94,20 @@ fn allow_file(state: State<AppState>, path: String) -> Result<String, String> {
 
 #[tauri::command]
 fn list_dir(state: State<AppState>, path: String) -> Result<Vec<DirEntry>, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     workspace.list(Path::new(&path))
 }
 
 #[tauri::command]
 fn read_file(state: State<AppState>, path: String) -> Result<String, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     workspace.read(Path::new(&path))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_file_base64(state: State<AppState>, path: String) -> Result<String, String> {
     let bytes = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.read_bytes(Path::new(&path))?
     };
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
@@ -112,7 +116,7 @@ fn read_file_base64(state: State<AppState>, path: String) -> Result<String, Stri
 #[tauri::command]
 fn write_file(state: State<AppState>, path: String, contents: String) -> Result<(), String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.write(Path::new(&path), &contents)
     };
     changed(&state, result)
@@ -121,7 +125,7 @@ fn write_file(state: State<AppState>, path: String, contents: String) -> Result<
 #[tauri::command]
 fn create_file(state: State<AppState>, path: String) -> Result<String, String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.create_file(Path::new(&path))
     };
     changed(&state, result)
@@ -130,13 +134,13 @@ fn create_file(state: State<AppState>, path: String) -> Result<String, String> {
 #[tauri::command]
 fn create_dir(state: State<AppState>, path: String) -> Result<String, String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.create_dir(Path::new(&path))
     };
     changed(&state, result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn format_rust(source: String) -> Result<String, String> {
     workspace::format_rust(&source)
 }
@@ -187,7 +191,7 @@ fn search_options(case_sensitive: bool, whole_word: bool, regex: bool) -> MatchO
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn search_workspace(
     state: State<AppState>,
     query: String,
@@ -195,52 +199,52 @@ fn search_workspace(
     whole_word: bool,
     regex: bool,
 ) -> Result<Vec<SearchMatch>, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     workspace.search(&query, search_options(case_sensitive, whole_word, regex))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_workspace_files(state: State<AppState>) -> Result<Vec<String>, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     workspace.list_files()
 }
 
 #[tauri::command]
 fn rename_path(state: State<AppState>, from: String, to: String) -> Result<String, String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.rename_path(Path::new(&from), Path::new(&to))
     };
     changed(&state, result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn duplicate_path(state: State<AppState>, from: String, to: String) -> Result<String, String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.duplicate_path(Path::new(&from), Path::new(&to))
     };
     changed(&state, result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_dropped(
     state: State<AppState>,
     sources: Vec<String>,
     destination: String,
 ) -> Result<workspace::ImportResult, String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         let sources = sources.iter().map(PathBuf::from).collect::<Vec<_>>();
         workspace.import_dropped(&sources, Path::new(&destination))
     };
     changed(&state, result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_path(state: State<AppState>, path: String) -> Result<(), String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.delete_path(Path::new(&path))
     };
     changed(&state, result)
@@ -248,88 +252,88 @@ fn delete_path(state: State<AppState>, path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn file_stamp(state: State<AppState>, path: String) -> Result<FileStamp, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     workspace.file_stamp(Path::new(&path))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_status(state: State<AppState>) -> Result<Vec<git::GitChange>, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::status(&workspace)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_diff(state: State<AppState>, path: String) -> Result<String, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::diff(&workspace, Path::new(&path))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_add(state: State<AppState>, path: String) -> Result<(), String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::stage(&workspace, Path::new(&path))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_unstage(state: State<AppState>, path: String) -> Result<(), String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::unstage(&workspace, Path::new(&path))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_discard(state: State<AppState>, path: String) -> Result<(), String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         git::discard(&workspace, Path::new(&path))
     };
     changed(&state, result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_commit(state: State<AppState>, message: String) -> Result<(), String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::commit(&workspace, &message)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_blame(state: State<AppState>, path: String, line: u32) -> Result<git::BlameLine, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::blame(&workspace, Path::new(&path), line)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_branches(state: State<AppState>) -> Result<git::GitBranches, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::branches(&workspace)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_checkout(state: State<AppState>, name: String) -> Result<(), String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         git::checkout(&workspace, &name)
     };
     changed(&state, result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_log(state: State<AppState>) -> Result<Vec<git::GitLogEntry>, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::log(&workspace)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_push(
     state: State<AppState>,
     username: Option<String>,
     secret: Option<String>,
     remember: Option<bool>,
 ) -> Result<String, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::push(&workspace, git_login(username, secret, remember))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_pull(
     state: State<AppState>,
     username: Option<String>,
@@ -337,87 +341,87 @@ fn git_pull(
     remember: Option<bool>,
 ) -> Result<String, String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         git::pull(&workspace, git_login(username, secret, remember))
     };
     changed(&state, result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_create_branch(state: State<AppState>, name: String) -> Result<(), String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         git::create_branch(&workspace, &name)
     };
     changed(&state, result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_delete_branch(state: State<AppState>, name: String) -> Result<(), String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::delete_branch(&workspace, &name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_publish(
     state: State<AppState>,
     username: Option<String>,
     secret: Option<String>,
     remember: Option<bool>,
 ) -> Result<String, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::publish(&workspace, git_login(username, secret, remember))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_abort_merge(state: State<AppState>) -> Result<(), String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         git::abort_merge(&workspace)
     };
     changed(&state, result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_head_file(state: State<AppState>, path: String) -> Result<String, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::file_at_head(&workspace, Path::new(&path))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_index_file(state: State<AppState>, path: String) -> Result<String, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::file_at_index(&workspace, Path::new(&path))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_merge(state: State<AppState>, name: String) -> Result<String, String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         git::merge(&workspace, &name)
     };
     touch_live(&state);
     result
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_take_side(state: State<AppState>, path: String, side: String) -> Result<(), String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         git::take_side(&workspace, Path::new(&path), &side)
     };
     touch_live(&state);
     result
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_fetch(
     state: State<AppState>,
     username: Option<String>,
     secret: Option<String>,
     remember: Option<bool>,
 ) -> Result<String, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::fetch(&workspace, git_login(username, secret, remember))
 }
 
@@ -432,33 +436,33 @@ fn git_login(username: Option<String>, secret: Option<String>, remember: Option<
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_stash(state: State<AppState>) -> Result<String, String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         git::stash(&workspace)
     };
     touch_live(&state);
     result
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_stash_list(state: State<AppState>) -> Result<Vec<git::GitStash>, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     git::stash_list(&workspace)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn git_stash_pop(state: State<AppState>, name: String) -> Result<String, String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         git::stash_pop(&workspace, &name)
     };
     touch_live(&state);
     result
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn replace_preview(
     state: State<AppState>,
     query: String,
@@ -467,7 +471,7 @@ fn replace_preview(
     whole_word: bool,
     regex: bool,
 ) -> Result<Vec<ReplaceMatch>, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     workspace.replace_preview(
         &query,
         &replacement,
@@ -475,7 +479,7 @@ fn replace_preview(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn replace_apply(
     state: State<AppState>,
     query: String,
@@ -486,7 +490,7 @@ fn replace_apply(
     regex: bool,
 ) -> Result<ReplaceResult, String> {
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.replace_apply(
             &query,
             &replacement,
@@ -502,7 +506,7 @@ fn parse_editorconfig(source: String) -> editorconfig::EditorConfig {
     editorconfig::parse_editorconfig(&source)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn lsp_open(
     app: AppHandle,
     state: State<AppState>,
@@ -521,7 +525,7 @@ fn lsp_open(
     servers.open(&app, &root, &path, &language, &text, version)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn lsp_change(
     state: State<AppState>,
     path: String,
@@ -533,7 +537,7 @@ fn lsp_change(
     servers.change(&path, &language, &text, version)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn lsp_save(
     state: State<AppState>,
     path: String,
@@ -544,13 +548,13 @@ fn lsp_save(
     servers.save(&path, &language, &text)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn lsp_close(state: State<AppState>, path: String, language: String) -> Result<(), String> {
     let servers = state.language_servers.lock().map_err(|err| err.to_string())?;
     servers.close(&path, &language)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn debug_start(
     app: AppHandle,
     state: State<AppState>,
@@ -559,25 +563,25 @@ fn debug_start(
     breakpoints: Vec<debug::DebugPoints>,
 ) -> Result<(), String> {
     let root = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.root_path().ok_or_else(|| "No workspace open".to_string())?
     };
     let mut session = state.debug.lock().map_err(|err| err.to_string())?;
     session.start(&app, &root, &path, &language, &breakpoints)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn debug_stop(state: State<AppState>) -> Result<(), String> {
     state.debug.lock().map_err(|err| err.to_string())?.stop();
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn debug_continue(state: State<AppState>) -> Result<(), String> {
     state.debug.lock().map_err(|err| err.to_string())?.resume("continue")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn debug_step(state: State<AppState>, kind: String) -> Result<(), String> {
     let command = match kind.as_str() {
         "over" => "next",
@@ -588,39 +592,39 @@ fn debug_step(state: State<AppState>, kind: String) -> Result<(), String> {
     state.debug.lock().map_err(|err| err.to_string())?.resume(command)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn debug_pause(state: State<AppState>) -> Result<(), String> {
     state.debug.lock().map_err(|err| err.to_string())?.resume("pause")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn debug_breakpoints(state: State<AppState>, breakpoints: Vec<debug::DebugPoints>) -> Result<(), String> {
     let root = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.root_path().ok_or_else(|| "No workspace open".to_string())?
     };
     let mut session = state.debug.lock().map_err(|err| err.to_string())?;
     session.set_breakpoints(&root, &breakpoints)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn debug_stack(state: State<AppState>) -> Result<Vec<debug::DebugFrame>, String> {
     state.debug.lock().map_err(|err| err.to_string())?.stack()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn debug_variables(state: State<AppState>, frame_id: i64) -> Result<Vec<debug::DebugVariable>, String> {
     state.debug.lock().map_err(|err| err.to_string())?.variables(frame_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn lsp_shutdown(state: State<AppState>) -> Result<(), String> {
     let mut servers = state.language_servers.lock().map_err(|err| err.to_string())?;
     servers.shutdown();
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn lsp_request(
     state: State<AppState>,
     language: String,
@@ -640,7 +644,7 @@ fn lsp_request(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_extension_dir(app: AppHandle, id: String) -> Result<(), String> {
     let directory = extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).directory(&id)?;
     let mut command = if cfg!(windows) {
@@ -663,22 +667,22 @@ fn open_extension_dir(app: AppHandle, id: String) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn history_record(app: AppHandle, path: String, contents: String) -> Result<(), String> {
     history::HistoryStore::new(config_subdir(&app, "history")?).record(&path, &contents)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn history_list(app: AppHandle, path: String) -> Result<Vec<HistoryEntry>, String> {
     history::HistoryStore::new(config_subdir(&app, "history")?).list(&path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn history_read(app: AppHandle, path: String, id: String) -> Result<String, String> {
     history::HistoryStore::new(config_subdir(&app, "history")?).read(&path, &id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_extensions(app: AppHandle) -> Result<Vec<InstalledExtension>, String> {
     extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).list()
 }
@@ -688,25 +692,25 @@ fn read_extension_file(app: AppHandle, id: String, relative: String) -> Result<S
     extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).read_file(&id, &relative)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn install_extension(app: AppHandle, source: String) -> Result<String, String> {
     extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).install(Path::new(&source))
 }
 
 #[tauri::command]
-fn marketplace_search(query: String, page: u32) -> Result<serde_json::Value, String> {
-    marketplace::search_catalogue(&query, page)
+async fn marketplace_search(query: String, page: u32) -> Result<serde_json::Value, String> {
+    update::blocking(move || marketplace::search_catalogue(&query, page)).await
 }
 
 #[tauri::command]
-fn marketplace_details(id: String) -> Result<serde_json::Value, String> {
-    marketplace::extension_details(&id)
+async fn marketplace_details(id: String) -> Result<serde_json::Value, String> {
+    update::blocking(move || marketplace::extension_details(&id)).await
 }
 
 #[tauri::command]
-fn marketplace_install(app: AppHandle, id: String) -> Result<String, String> {
+async fn marketplace_install(app: AppHandle, id: String) -> Result<String, String> {
     let store = extensions::ExtensionStore::new(config_subdir(&app, "extensions")?);
-    marketplace::install_from_catalogue(&store, &id)
+    update::blocking(move || marketplace::install_from_catalogue(&store, &id)).await
 }
 
 #[tauri::command]
@@ -714,31 +718,31 @@ fn set_extension_denials(app: AppHandle, denials: serde_json::Value) -> Result<(
     extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).set_denials(&denials)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn extension_read_workspace(app: AppHandle, state: State<AppState>, id: String, path: String) -> Result<String, String> {
     extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).require_permission(&id, "workspace.read")?;
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     workspace.read_confined(Path::new(&path))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn extension_write_workspace(app: AppHandle, state: State<AppState>, id: String, path: String, contents: String) -> Result<(), String> {
     extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).require_permission(&id, "workspace.write")?;
     let result = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         workspace.write_confined(Path::new(&path), &contents)
     };
     changed(&state, result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_extension(app: AppHandle, id: String) -> Result<(), String> {
     extensions::ExtensionStore::new(config_subdir(&app, "extensions")?).remove(&id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn workspace_has_html(state: State<AppState>) -> Result<bool, String> {
-    let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+    let workspace = snapshot(&state)?;
     workspace.has_html()
 }
 
@@ -748,10 +752,10 @@ fn live_status(state: State<AppState>) -> Result<Option<u16>, String> {
     Ok(live.port())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn live_start(app: AppHandle, state: State<AppState>) -> Result<u16, String> {
     let root = {
-        let workspace = state.workspace.lock().map_err(|err| err.to_string())?;
+        let workspace = snapshot(&state)?;
         if !workspace.has_html()? {
             return Err("This folder has no HTML file.".to_string());
         }

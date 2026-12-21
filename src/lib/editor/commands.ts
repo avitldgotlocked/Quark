@@ -21,7 +21,25 @@ export type EditorAction =
   | "fold"
   | "unfold"
   | "foldAll"
-  | "unfoldAll";
+  | "unfoldAll"
+  | "selectNext"
+  | "complete"
+  | "deleteLine"
+  | "copyLineUp"
+  | "copyLineDown"
+  | "insertLineBelow"
+  | "insertLineAbove"
+  | "addCursorAbove"
+  | "addCursorBelow"
+  | "selectAllOccurrences"
+  | "selectLine"
+  | "expandSelection"
+  | "shrinkSelection"
+  | "jumpToBracket"
+  | "joinLines"
+  | "cursorUndo"
+  | "scrollLineUp"
+  | "scrollLineDown";
 
 export async function performEditorAction(view: EngineView, action: EditorAction) {
   await view.perform(action);

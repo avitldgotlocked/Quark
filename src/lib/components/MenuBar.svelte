@@ -35,6 +35,9 @@
   import UnfoldVertical from "@lucide/svelte/icons/unfold-vertical";
   import Undo from "@lucide/svelte/icons/undo";
   import X from "@lucide/svelte/icons/x";
+  import PanelBottom from "@lucide/svelte/icons/panel-bottom";
+  import PanelRight from "@lucide/svelte/icons/panel-right";
+  import QuarkMark from "./QuarkMark.svelte";
   import type { EditorAction } from "$lib/editor/commands";
 
   type CommandItem = { id: string; title: string };
@@ -127,7 +130,7 @@
   } = $props();
 
   function hint(command: string, fallback: string) {
-    return hints[command] ?? fallback;
+    return (hints[command] ?? fallback).replace(/Arrow/g, "");
   }
 
   let openMenu = $state<string | null>(null);
@@ -135,6 +138,10 @@
 
   function toggle(id: string) {
     openMenu = openMenu === id ? null : id;
+  }
+
+  function hover(id: string) {
+    if (openMenu !== null && openMenu !== id) openMenu = id;
   }
 
   function choose(action: () => void) {
@@ -155,8 +162,9 @@
 <svelte:window onpointerdown={onWindowPointerDown} />
 
 <nav class="menubar" bind:this={bar} aria-label="Main">
+  <span class="brand" title="Quark"><QuarkMark size={18} /></span>
   <div class="menu-root">
-    <button type="button" class="menu-label" aria-expanded={openMenu === "file"} onclick={() => toggle("file")}>
+    <button type="button" class="menu-label" aria-expanded={openMenu === "file"} onclick={() => toggle("file")} onpointerenter={() => hover("file")}>
       File
     </button>
     {#if openMenu === "file"}
@@ -203,7 +211,7 @@
   </div>
 
   <div class="menu-root">
-    <button type="button" class="menu-label" aria-expanded={openMenu === "edit"} onclick={() => toggle("edit")}>
+    <button type="button" class="menu-label" aria-expanded={openMenu === "edit"} onclick={() => toggle("edit")} onpointerenter={() => hover("edit")}>
       Edit
     </button>
     {#if openMenu === "edit"}
@@ -227,8 +235,8 @@
         <div class="menu-separator"></div>
         <button type="button" role="menuitem" disabled={!canEdit} onclick={() => edit("comment")}><MessageSquare size={15} /> Toggle Comment <span class="menu-hint">{hint("edit.comment", "Ctrl+/")}</span></button>
         <button type="button" role="menuitem" disabled={!canEdit} onclick={() => edit("duplicate")}><Copy size={15} /> Duplicate Line</button>
-        <button type="button" role="menuitem" disabled={!canEdit} onclick={() => edit("moveUp")}><ArrowUp size={15} /> Move Line Up <span class="menu-hint">{hint("edit.moveUp", "Alt+Up")}</span></button>
-        <button type="button" role="menuitem" disabled={!canEdit} onclick={() => edit("moveDown")}><ArrowDown size={15} /> Move Line Down <span class="menu-hint">{hint("edit.moveDown", "Alt+Down")}</span></button>
+        <button type="button" role="menuitem" disabled={!canEdit} onclick={() => edit("moveUp")}><ArrowUp size={15} /> Move Line Up <span class="menu-hint">{hint("edit.moveUp", "Alt+ArrowUp")}</span></button>
+        <button type="button" role="menuitem" disabled={!canEdit} onclick={() => edit("moveDown")}><ArrowDown size={15} /> Move Line Down <span class="menu-hint">{hint("edit.moveDown", "Alt+ArrowDown")}</span></button>
         <button type="button" role="menuitem" disabled={!canEdit} onclick={() => edit("fold")}><FoldVertical size={15} /> Fold</button>
         <button type="button" role="menuitem" disabled={!canEdit} onclick={() => edit("unfold")}><UnfoldVertical size={15} /> Unfold</button>
         <button type="button" role="menuitem" disabled={!canEdit} onclick={() => edit("foldAll")}><FoldVertical size={15} /> Fold All</button>
@@ -251,7 +259,7 @@
   </div>
 
   <div class="menu-root">
-    <button type="button" class="menu-label" aria-expanded={openMenu === "view"} onclick={() => toggle("view")}>
+    <button type="button" class="menu-label" aria-expanded={openMenu === "view"} onclick={() => toggle("view")} onpointerenter={() => hover("view")}>
       View
     </button>
     {#if openMenu === "view"}
@@ -302,7 +310,7 @@
   </div>
 
   <div class="menu-root">
-    <button type="button" class="menu-label" aria-expanded={openMenu === "terminal"} onclick={() => toggle("terminal")}>
+    <button type="button" class="menu-label" aria-expanded={openMenu === "terminal"} onclick={() => toggle("terminal")} onpointerenter={() => hover("terminal")}>
       Terminal
     </button>
     {#if openMenu === "terminal"}
@@ -326,7 +334,7 @@
   </div>
 
   <div class="menu-root">
-    <button type="button" class="menu-label" aria-expanded={openMenu === "help"} onclick={() => toggle("help")}>
+    <button type="button" class="menu-label" aria-expanded={openMenu === "help"} onclick={() => toggle("help")} onpointerenter={() => hover("help")}>
       Help
     </button>
     {#if openMenu === "help"}
@@ -337,23 +345,61 @@
       </div>
     {/if}
   </div>
+
+  <button type="button" class="search" title="Command Palette" onclick={() => choose(onCommandPalette)}>
+    <Search size={14} />
+    <span class="search-text">Search commands</span>
+    <kbd>{hint("view.palette", "Ctrl+Shift+P")}</kbd>
+  </button>
+
+  <div class="tools">
+    <button
+      type="button"
+      class="tool"
+      aria-pressed={showExplorer}
+      title={showExplorer ? "Hide side bar" : "Show side bar"}
+      onclick={() => choose(onToggleExplorer)}
+    >
+      {#if sidebarSide === "right"}<PanelRight size={16} />{:else}<PanelLeft size={16} />{/if}
+    </button>
+    <button
+      type="button"
+      class="tool"
+      aria-pressed={showTerminal}
+      title={showTerminal ? "Hide panel" : "Show panel"}
+      onclick={() => choose(onToggleTerminal)}
+    >
+      <PanelBottom size={16} />
+    </button>
+    <button type="button" class="tool" aria-pressed={splitOpen} title={splitOpen ? "Close split" : "Split editor"} disabled={!canEdit && !splitOpen} onclick={() => choose(onSplit)}>
+      <Columns2 size={16} />
+    </button>
+  </div>
 </nav>
 
 <style>
   .menubar {
+    position: relative;
     display: flex;
-    align-items: stretch;
-    gap: 2px;
-    height: 32px;
-    padding: 0 6px;
+    align-items: center;
+    gap: 1px;
+    height: 40px;
+    padding: 0 8px 0 14px;
     background: var(--panel);
-    border-bottom: 1px solid var(--border);
+    color: var(--fg);
+  }
+
+  .brand {
+    display: grid;
+    place-items: center;
+    margin-right: 10px;
+    color: var(--text);
   }
 
   .menu-root {
     position: relative;
     display: flex;
-    align-items: stretch;
+    align-items: center;
   }
 
   .menu-label,
@@ -365,8 +411,10 @@
   }
 
   .menu-label {
-    padding: 0 10px;
-    border-radius: 4px;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    color: var(--muted);
   }
 
   .menu-label:hover,
@@ -377,57 +425,149 @@
 
   .menu-list {
     position: absolute;
-    top: 100%;
+    top: calc(100% + 6px);
     left: 0;
     z-index: 20;
     display: flex;
     flex-direction: column;
-    min-width: 240px;
+    min-width: 252px;
     max-height: min(70vh, 560px);
     overflow: auto;
-    padding: 4px;
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    padding: 5px;
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-pop);
+    animation: pop-in 120ms ease-out;
   }
 
   .menu-list button {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 8px;
-    border-radius: 4px;
+    gap: 10px;
+    min-height: 28px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
     text-align: left;
+    white-space: nowrap;
+  }
+
+  .menu-list button :global(svg) {
+    flex: none;
+    color: var(--muted);
   }
 
   .menu-list button:hover:not(:disabled) {
-    background: var(--hover);
+    background: var(--accent-soft);
     color: var(--text);
+  }
+
+  .menu-list button:hover:not(:disabled) :global(svg) {
+    color: var(--accent);
   }
 
   .menu-hint {
     margin-left: auto;
+    padding-left: 24px;
     color: var(--muted);
-    font-size: 12px;
+    font-size: 11.5px;
   }
 
   .menu-list button:disabled {
-    opacity: 0.45;
+    opacity: 0.42;
     cursor: default;
   }
 
   .menu-separator {
     height: 1px;
-    margin: 4px 0;
-    background: var(--border);
+    margin: 5px 6px;
+    background: var(--line);
   }
 
   .menu-heading {
-    padding: 4px 8px 2px;
+    padding: 6px 8px 3px;
     color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .search {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: min(420px, 36vw);
+    height: 28px;
+    padding: 0 6px 0 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--editor-bg);
+    color: var(--muted);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .search:hover {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+    color: var(--fg);
+  }
+
+  .search-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  kbd {
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--hover);
+    color: var(--muted);
+    font: inherit;
     font-size: 11px;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
+  }
+
+  .tools {
+    display: flex;
+    gap: 2px;
+    margin-left: auto;
+  }
+
+  .tool {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 28px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+
+  .tool:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+  }
+
+  .tool[aria-pressed="true"] {
+    color: var(--fg);
+  }
+
+  .tool:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  @media (max-width: 860px) {
+    .search {
+      display: none;
+    }
   }
 </style>

@@ -8,8 +8,8 @@ export const defaultBindings: Record<string, string> = {
   "edit.goto": "Ctrl+G",
   "edit.format": "Shift+Alt+F",
   "edit.comment": "Ctrl+/",
-  "edit.moveUp": "Alt+Up",
-  "edit.moveDown": "Alt+Down",
+  "edit.moveUp": "Alt+ArrowUp",
+  "edit.moveDown": "Alt+ArrowDown",
   "edit.findNext": "F3",
   "edit.findPrevious": "Shift+F3",
   "edit.selectNext": "Ctrl+D",
@@ -30,6 +30,24 @@ export const defaultBindings: Record<string, string> = {
   "edit.foldAll": "Ctrl+Alt+[",
   "edit.unfoldAll": "Ctrl+Alt+]",
   "edit.complete": "Ctrl+Space",
+  "edit.deleteLine": "Ctrl+Shift+K",
+  "edit.copyLineUp": "Shift+Alt+ArrowUp",
+  "edit.copyLineDown": "Shift+Alt+ArrowDown",
+  "edit.insertLineBelow": "Ctrl+Enter",
+  "edit.insertLineAbove": "Ctrl+Shift+Enter",
+  "edit.addCursorAbove": "Ctrl+Alt+ArrowUp",
+  "edit.addCursorBelow": "Ctrl+Alt+ArrowDown",
+  "edit.selectAllOccurrences": "Ctrl+Shift+L",
+  "edit.selectLine": "Ctrl+L",
+  "edit.expandSelection": "Shift+Alt+ArrowRight",
+  "edit.shrinkSelection": "Shift+Alt+ArrowLeft",
+  "edit.jumpToBracket": "Ctrl+Shift+\\",
+  "edit.joinLines": "Ctrl+J",
+  "edit.cursorUndo": "Ctrl+U",
+  "edit.scrollLineUp": "Ctrl+ArrowUp",
+  "edit.scrollLineDown": "Ctrl+ArrowDown",
+  "edit.indent": "Ctrl+]",
+  "edit.outdent": "Ctrl+[",
   "view.palette": "Ctrl+Shift+P",
 };
 
@@ -48,6 +66,24 @@ export const editorCommands = new Set([
   "edit.foldAll",
   "edit.unfoldAll",
   "edit.complete",
+  "edit.deleteLine",
+  "edit.copyLineUp",
+  "edit.copyLineDown",
+  "edit.insertLineBelow",
+  "edit.insertLineAbove",
+  "edit.addCursorAbove",
+  "edit.addCursorBelow",
+  "edit.selectAllOccurrences",
+  "edit.selectLine",
+  "edit.expandSelection",
+  "edit.shrinkSelection",
+  "edit.jumpToBracket",
+  "edit.joinLines",
+  "edit.cursorUndo",
+  "edit.scrollLineUp",
+  "edit.scrollLineDown",
+  "edit.indent",
+  "edit.outdent",
 ]);
 
 const KEY_NAMES = /^(F\d{1,2}|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Enter|Escape|Tab|Backspace|Delete|Home|End|PageUp|PageDown|Space|[A-Za-z0-9.,/;'`\[\]\\=\-])$/;
@@ -83,8 +119,8 @@ export function normalizeChord(value: unknown): string | null {
   return chord;
 }
 
-export function eventChord(event: KeyboardEvent): string | null {
-  if (event.repeat) return null;
+export function eventChord(event: KeyboardEvent, allowRepeat = false): string | null {
+  if (event.repeat && !allowRepeat) return null;
   const key = eventKey(event);
   if (!key) return null;
   return normalizeChord(
@@ -103,7 +139,7 @@ export function resolveBindings(
     }
     byChord.set(chord, command);
   };
-  for (const [command, chord] of Object.entries(defaultBindings)) assign(command, chord);
+  for (const [command, chord] of Object.entries(defaultBindings)) assign(command, normalizeChord(chord) ?? chord);
   for (const binding of extensionBindings) {
     const chord = normalizeChord(binding.key);
     if (chord) assign(binding.command, chord);
@@ -142,6 +178,10 @@ function canonicalKey(part: string): string {
   if (lower === "arrowdown") return "ArrowDown";
   if (lower === "arrowleft") return "ArrowLeft";
   if (lower === "arrowright") return "ArrowRight";
+  if (lower === "up") return "ArrowUp";
+  if (lower === "down") return "ArrowDown";
+  if (lower === "left") return "ArrowLeft";
+  if (lower === "right") return "ArrowRight";
   if (part.length === 1) return part.length === 1 && /[a-z]/i.test(part) ? part.toUpperCase() : part;
   return part;
 }
@@ -152,6 +192,21 @@ function eventKey(event: KeyboardEvent): string | null {
   if (/^F\d{1,2}$/.test(event.key) || event.key.startsWith("Arrow") || ["Enter", "Escape", "Tab", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
     return event.key;
   }
+  if ((event.ctrlKey || event.metaKey || event.altKey) && CODE_KEYS[event.code]) return CODE_KEYS[event.code] ?? null;
   if (event.key.length === 1) return /[a-z]/i.test(event.key) ? event.key.toUpperCase() : event.key;
   return null;
 }
+
+const CODE_KEYS: Record<string, string> = {
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Slash: "/",
+  Period: ".",
+  Comma: ",",
+  Semicolon: ";",
+  Quote: "'",
+  Backquote: "`",
+  Minus: "-",
+  Equal: "=",
+};

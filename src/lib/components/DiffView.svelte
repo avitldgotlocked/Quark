@@ -75,26 +75,11 @@
 </div>
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 30;
-    display: grid;
-    place-items: center;
-    background: rgba(0, 0, 0, 0.45);
-  }
 
   .dialog {
     width: min(960px, calc(100vw - 32px));
     height: min(640px, calc(100vh - 32px));
-    display: flex;
-    flex-direction: column;
     gap: 8px;
-    padding: 16px;
-    background: var(--panel);
-    color: var(--fg);
-    border: 1px solid var(--border);
-    border-radius: 8px;
   }
 
   header {
@@ -148,7 +133,7 @@
     background: var(--bg);
     color: var(--text);
     border: 1px solid var(--border);
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
     font-size: 12px;
     line-height: 1.45;
@@ -210,7 +195,7 @@
     border: 1px solid var(--border);
     background: var(--hover);
     color: inherit;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     padding: 4px 8px;
     cursor: pointer;
   }

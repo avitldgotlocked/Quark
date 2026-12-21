@@ -73,23 +73,9 @@
 </div>
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 40;
-    display: grid;
-    place-items: center;
-    background: rgba(0, 0, 0, 0.45);
-  }
 
   .dialog {
     width: min(420px, calc(100vw - 32px));
-    padding: 16px;
-    background: var(--panel);
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
   }
 
   h2 {
@@ -107,7 +93,7 @@
     margin: 0 0 10px;
     padding: 8px 10px;
     background: var(--bg);
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     font-family: inherit;
   }
 
@@ -141,7 +127,7 @@
 
   button {
     border: 0;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     padding: 6px 12px;
     cursor: pointer;
   }

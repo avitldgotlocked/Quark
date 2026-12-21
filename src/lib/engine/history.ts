@@ -1,4 +1,5 @@
 import { Document } from "./document";
+import { sameSelection, type Selection } from "./selection";
 
 export type HistoryEdit = {
   from: number;
@@ -6,25 +7,68 @@ export type HistoryEdit = {
   inserted: string;
 };
 
+export type HistoryKind = "type" | "delete" | "other";
+
+export type HistoryGroup = {
+  edits: HistoryEdit[];
+  before: Selection | null;
+  after: Selection | null;
+  kind: HistoryKind;
+  time: number;
+};
+
+export type HistoryResult = {
+  edits: HistoryEdit[];
+  selection: Selection | null;
+  from: number;
+};
+
+const LIMIT = 1000;
+const MERGE_MS = 500;
+
 export class History {
-  private undoStack: HistoryEdit[][] = [];
-  private redoStack: HistoryEdit[][] = [];
-  private open: HistoryEdit[] | null = null;
+  private undoStack: HistoryGroup[] = [];
+  private redoStack: HistoryGroup[] = [];
+  private open: HistoryGroup | null = null;
+  private sealed = true;
 
-  begin() {
-    if (!this.open) this.open = [];
+  begin(selection: Selection | null = null, kind: HistoryKind = "other", now = Date.now()) {
+    if (this.open) return;
+    const last = this.undoStack[this.undoStack.length - 1];
+    if (
+      !this.sealed &&
+      last &&
+      kind !== "other" &&
+      last.kind === kind &&
+      now - last.time < MERGE_MS &&
+      selection &&
+      last.after &&
+      sameSelection(selection, last.after)
+    ) {
+      this.undoStack.pop();
+      this.open = last;
+      return;
+    }
+    this.open = { edits: [], before: selection, after: null, kind, time: now };
   }
 
-  end() {
-    if (this.open && this.open.length > 0) this.undoStack.push(this.open);
+  end(selection: Selection | null = null, now = Date.now()) {
+    const group = this.open;
     this.open = null;
+    if (!group || group.edits.length === 0) return;
+    group.after = selection ?? group.after;
+    group.time = now;
+    this.undoStack.push(group);
+    if (this.undoStack.length > LIMIT) this.undoStack.splice(0, this.undoStack.length - LIMIT);
+    this.sealed = group.kind === "other";
   }
 
-  extend(doc: Document, from: number, to: number, inserted: string): boolean {
-    const last = this.open?.[this.open.length - 1];
-    if (!this.open || !last || last.removed !== "" || to !== from || last.from + last.inserted.length !== from) return false;
-    this.apply(doc, from, to, inserted);
-    return true;
+  seal() {
+    this.sealed = true;
+  }
+
+  get isOpen(): boolean {
+    return this.open !== null;
   }
 
   apply(doc: Document, from: number, to: number, inserted: string) {
@@ -40,35 +84,46 @@ export class History {
     doc.replace(start, end, inserted);
     const edit = { from: start, removed, inserted };
     this.redoStack.length = 0;
-    if (this.open) this.open.push(edit);
-    else this.undoStack.push([edit]);
+    if (this.open) this.open.edits.push(edit);
+    else {
+      this.undoStack.push({ edits: [edit], before: null, after: null, kind: "other", time: Date.now() });
+      this.sealed = true;
+    }
   }
 
-  undo(doc: Document): HistoryEdit[] | null {
+  undo(doc: Document): HistoryResult | null {
     this.end();
     const group = this.undoStack.pop();
     if (!group) return null;
-    for (let index = group.length - 1; index >= 0; index -= 1) {
-      const edit = group[index];
+    let from = doc.length;
+    for (let index = group.edits.length - 1; index >= 0; index -= 1) {
+      const edit = group.edits[index];
       if (!edit) continue;
       doc.replace(edit.from, edit.from + edit.inserted.length, edit.removed);
+      from = Math.min(from, edit.from);
     }
     this.redoStack.push(group);
-    return group;
+    this.sealed = true;
+    const last = group.edits[0];
+    return { edits: group.edits, selection: group.before, from: Math.min(from, last?.from ?? from) };
   }
 
-  redo(doc: Document): HistoryEdit[] | null {
+  redo(doc: Document): HistoryResult | null {
+    this.end();
     const group = this.redoStack.pop();
     if (!group) return null;
-    for (const edit of group) {
+    let from = doc.length;
+    for (const edit of group.edits) {
       doc.replace(edit.from, edit.from + edit.removed.length, edit.inserted);
+      from = Math.min(from, edit.from);
     }
     this.undoStack.push(group);
-    return group;
+    this.sealed = true;
+    return { edits: group.edits, selection: group.after, from };
   }
 
   get canUndo(): boolean {
-    return this.undoStack.length > 0 || (this.open?.length ?? 0) > 0;
+    return this.undoStack.length > 0 || (this.open?.edits.length ?? 0) > 0;
   }
 
   get canRedo(): boolean {

@@ -86,11 +86,7 @@ pub fn install_from_catalogue(store: &ExtensionStore, id: &str) -> Result<String
     let package_url = reqwest::Url::parse(&info.download_url).map_err(|err| err.to_string())?;
     let bytes = get_limited(&package_url, PACKAGE_LIMIT)?;
     verify_sha256(&bytes, &info.sha256)?;
-    let path = std::env::temp_dir().join(format!("quark-market-{}-{id}.zip", std::process::id()));
-    std::fs::write(&path, &bytes).map_err(|err| err.to_string())?;
-    let installed = store.install(&path);
-    let _ = std::fs::remove_file(&path);
-    let installed = installed?;
+    let installed = store.install_package_bytes(bytes)?;
     if installed != id {
         let _ = store.remove(&installed);
         return Err("the package id does not match the catalogue".to_string());

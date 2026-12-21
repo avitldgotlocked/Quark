@@ -100,7 +100,11 @@
   </div>
   <div class="term-body">
     {#if sessions.length === 0}
-      <p class="hint"><SquareTerminal size={14} /> Open a terminal to run commands.</p>
+      <div class="hint">
+        <SquareTerminal size={14} />
+        <span>No terminal is open.</span>
+        <button type="button" class="ui-button" onclick={() => void open()}><Plus size={14} /> New Terminal</button>
+      </div>
     {/if}
     {#each sessions as session (session.id)}
       <TerminalView id={session.id} active={session.id === activeId} {visible} {theme} {fontFamily} {onOpenLocation} />
@@ -121,19 +125,26 @@
     display: flex;
     align-items: center;
     gap: 2px;
-    min-height: 30px;
+    flex: none;
+    min-height: 32px;
+    padding: 0 6px;
     overflow-x: auto;
-    background: var(--panel);
   }
 
   .term-tab {
     display: flex;
     align-items: center;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    color: var(--muted);
+  }
+
+  .term-tab:hover {
     color: var(--fg);
   }
 
   .term-tab.active {
-    background: var(--bg);
+    background: var(--hover);
     color: var(--text);
   }
 
@@ -145,15 +156,39 @@
     cursor: pointer;
   }
 
+  .term-tab button {
+    display: grid;
+    place-items: center;
+    height: 100%;
+    font-size: 12px;
+  }
+
   .term-tab button:first-child {
-    padding: 6px 4px 6px 10px;
+    padding: 0 4px 0 10px;
+  }
+
+  .term-tab button:last-child {
+    width: 22px;
+    border-radius: var(--radius-sm);
+    opacity: 0.6;
+  }
+
+  .term-tab button:last-child:hover {
+    opacity: 1;
   }
 
   .add {
     display: grid;
     place-items: center;
-    width: 28px;
-    height: 28px;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    color: var(--muted);
+  }
+
+  .add:hover {
+    background: var(--hover);
+    color: var(--text);
   }
 
   .term-body {
@@ -161,15 +196,19 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    background: var(--bg);
+    background: var(--editor-bg);
   }
 
   .hint {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     margin: 0;
-    padding: 8px 12px;
+    padding: 8px 6px;
     color: var(--muted);
+  }
+
+  .hint .ui-button {
+    margin-left: 4px;
   }
 </style>

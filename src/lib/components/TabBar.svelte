@@ -55,6 +55,7 @@
   }
 </script>
 
+{#if tabs.length > 0}
 <div class="tabs" role="tablist">
   {#each tabs as tab (tab.path)}
     <div
@@ -67,46 +68,78 @@
     >
       <button type="button" class="tab-select" role="tab" aria-selected={tab.path === activePath} title={tab.path} onclick={() => onSelect(tab.path)}>
         <FileTypeIcon name={tab.name} size={14} />
-        {#if tab.dirty}<span class="dirty">●</span>{/if}
         <span class="label">{tab.name}</span>
       </button>
       <button
         type="button"
         class="close"
-        aria-label={`Close ${tab.name}`}
+        class:is-dirty={tab.dirty}
+        aria-label={tab.dirty ? `Close ${tab.name} (unsaved changes)` : `Close ${tab.name}`}
+        title={tab.dirty ? "Unsaved changes" : undefined}
         onclick={() => onClose(tab.path)}
       >
-        <X size={14} />
+        <span class="dirty-dot" aria-hidden="true"></span>
+        <X size={13} />
       </button>
     </div>
   {/each}
 </div>
+{/if}
 
 <style>
   .tabs {
     display: flex;
-    align-items: stretch;
+    align-items: center;
     gap: 2px;
-    min-height: 36px;
+    flex: none;
+    height: 40px;
+    padding: 0 6px;
     overflow-x: auto;
-    background: var(--panel);
-    border-bottom: 1px solid var(--border);
+    overflow-y: hidden;
+    scrollbar-width: none;
+    background: var(--editor-bg);
+    border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  }
+
+  .tabs::-webkit-scrollbar {
+    display: none;
   }
 
   .tab {
+    position: relative;
     display: flex;
     align-items: center;
+    flex: none;
     max-width: 220px;
+    height: 30px;
+    border-radius: var(--radius);
+    color: var(--muted);
+    transition: background-color 90ms ease, color 90ms ease;
+  }
+
+  .tab:hover {
+    background: var(--hover);
     color: var(--fg);
   }
 
   .tab.active {
-    background: var(--bg);
+    background: color-mix(in srgb, var(--hover) 80%, var(--editor-bg));
     color: var(--text);
   }
 
+  .tab.active::after {
+    content: "";
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: -5px;
+    height: 2px;
+    border-radius: 2px 2px 0 0;
+    background: var(--accent);
+  }
+
   .tab.dragging {
-    opacity: 0.55;
+    opacity: 0.5;
   }
 
   .tab-select,
@@ -120,9 +153,11 @@
   .tab-select {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     min-width: 0;
-    padding: 8px 4px 8px 12px;
+    height: 100%;
+    padding: 0 2px 0 10px;
+    border-radius: var(--radius) 0 0 var(--radius);
   }
 
   .label {
@@ -131,30 +166,48 @@
     white-space: nowrap;
   }
 
-  .dirty {
-    color: var(--dirty);
-    font-size: 10px;
-  }
-
   .close {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+    position: relative;
+    display: grid;
+    place-items: center;
     width: 22px;
     height: 22px;
-    margin-right: 4px;
+    margin: 0 4px 0 2px;
     padding: 0;
-    border-radius: 4px;
+    border-radius: 5px;
     color: var(--muted);
   }
 
-  .close:hover {
-    background: var(--hover);
-    color: var(--text);
+  .close > :global(svg) {
+    opacity: 0;
   }
 
-  .close:hover,
-  .tab-select:hover {
+  .tab:hover .close > :global(svg),
+  .tab.active .close:not(.is-dirty) > :global(svg),
+  .close:focus-visible > :global(svg) {
+    opacity: 1;
+  }
+
+  .dirty-dot {
+    position: absolute;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--dirty);
+    opacity: 0;
+  }
+
+  .close.is-dirty .dirty-dot {
+    opacity: 1;
+  }
+
+  .tab:hover .close.is-dirty .dirty-dot,
+  .close.is-dirty:focus-visible .dirty-dot {
+    opacity: 0;
+  }
+
+  .close:hover {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
     color: var(--text);
   }
 </style>

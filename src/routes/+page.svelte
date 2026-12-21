@@ -22,6 +22,18 @@
   import TextCursor from "@lucide/svelte/icons/text-cursor";
   import Type from "@lucide/svelte/icons/type";
   import X from "@lucide/svelte/icons/x";
+  import ClipboardCopy from "@lucide/svelte/icons/clipboard-copy";
+  import CopyPlus from "@lucide/svelte/icons/copy-plus";
+  import Command from "@lucide/svelte/icons/command";
+  import FileSearch from "@lucide/svelte/icons/file-search";
+  import PencilLine from "@lucide/svelte/icons/pencil-line";
+  import ScrollText from "@lucide/svelte/icons/scroll-text";
+  import SettingsIcon from "@lucide/svelte/icons/settings";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import CircleX from "@lucide/svelte/icons/circle-x";
+  import QuarkMark from "$lib/components/QuarkMark.svelte";
   import {
     clearWorkspace,
     allowFile,
@@ -267,6 +279,24 @@
   let gitChanges = $state<GitChange[]>([]);
   let sidebarMode = $state<"files" | "changes" | "outline" | "debug" | "extensions">("files");
   let bottomMode = $state<"terminal" | "output">("terminal");
+
+  type SideMode = "files" | "changes" | "outline" | "debug" | "extensions";
+  const sideModes: { id: SideMode; label: string; icon: typeof Files }[] = [
+    { id: "files", label: "Explorer", icon: Files },
+    { id: "changes", label: "Source control", icon: GitBranch },
+    { id: "outline", label: "Outline", icon: ListTree },
+    { id: "debug", label: "Run and debug", icon: Bug },
+    { id: "extensions", label: "Extensions", icon: Puzzle },
+  ];
+
+  function chooseSideMode(mode: SideMode) {
+    if (settings.showExplorer && sidebarMode === mode) {
+      updateSettings({ ...settings, showExplorer: false });
+      return;
+    }
+    sidebarMode = mode;
+    if (!settings.showExplorer) updateSettings({ ...settings, showExplorer: true });
+  }
   let debugPoints = $state<DebugPoint[]>([]);
   let debugStatus = $state<"idle" | "running" | "paused">("idle");
   let debugFrames = $state<DebugFrame[]>([]);
@@ -316,11 +346,13 @@
   let gitRejected = $state(false);
   let gitLogin = $state<null | { error: string; username: string; remember: boolean; resolve: (login: GitLogin | null) => void }>(null);
   const noUpstreamNotice = "This branch has no upstream.";
-  let autoSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  const autoSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const changeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const savingPaths = new Set<string>();
+  let polling = false;
   let reloadRequest = $state<null | { path: string; name: string; resolve: (choice: "reload" | "keep") => void }>(null);
   const stamps = new Map<string, number>();
   const documentVersions = new Map<string, number>();
-  let changeTimer: ReturnType<typeof setTimeout> | undefined;
   let prompt = $state<null | { message: string; resolve: (choice: SaveChoice) => void }>(null);
   let terminalApi = $state<{ open: () => void; closeActive: () => void; run: (line: string) => Promise<void> } | null>(null);
   let focusedPath = $derived(focusedPane === "secondary" && secondaryPath ? secondaryPath : activePath);
@@ -369,7 +401,14 @@
   let themeChoices = $derived.by(() => {
     themeRevision;
     const extra = listThemes().filter((theme) => !builtinThemes.some((item) => item.id === theme.id));
-    const choices = [...builtinThemes, ...extra].map((theme) => ({ id: theme.id, name: theme.name }));
+    const choices: { id: string; name: string; preview?: { chrome: string; editor: string; accent: string; text: string } }[] = [
+      ...builtinThemes,
+      ...extra,
+    ].map((theme) => ({
+      id: theme.id,
+      name: theme.name,
+      preview: { chrome: theme.panel, editor: theme.editorBackground, accent: theme.accent, text: theme.editorForeground },
+    }));
     if (!choices.some((theme) => theme.id === settings.theme)) {
       choices.unshift({ id: settings.theme, name: settings.theme });
     }
@@ -915,6 +954,10 @@
         }
       }
     }
+    clearTimeout(autoSaveTimers.get(path));
+    autoSaveTimers.delete(path);
+    clearTimeout(changeTimers.get(path));
+    changeTimers.delete(path);
     releaseImage(tab);
     const index = tabs.findIndex((item) => item.path === path);
     const remaining = tabs.filter((item) => item.path !== path);
@@ -947,19 +990,29 @@
       if (current.languageId !== nextId) assignLanguage(current, nextId, detected?.name ?? "Plain Text");
     }
     if (settings.autoSave && !current.readOnly && !current.imageUrl) {
-      clearTimeout(autoSaveTimer);
-      autoSaveTimer = setTimeout(() => {
-        void saveTab(current)
-          .then(() => report("Saved", false))
-          .catch((error) => report(errorMessage(error), true));
-      }, 1000);
+      clearTimeout(autoSaveTimers.get(path));
+      autoSaveTimers.set(
+        path,
+        setTimeout(() => {
+          autoSaveTimers.delete(path);
+          if (!tabs.includes(current)) return;
+          void saveTab(current)
+            .then(() => report("Saved", false))
+            .catch((error) => report(errorMessage(error), true));
+        }, 1000),
+      );
     }
     const language = lspLanguage(current.languageId);
     if (!language) return;
-    clearTimeout(changeTimer);
-    changeTimer = setTimeout(() => {
-      void syncDocument(current, documentVersions.has(current.path) ? "change" : "open");
-    }, 300);
+    clearTimeout(changeTimers.get(path));
+    changeTimers.set(
+      path,
+      setTimeout(() => {
+        changeTimers.delete(path);
+        if (!tabs.includes(current)) return;
+        void syncDocument(current, documentVersions.has(current.path) ? "change" : "open");
+      }, 300),
+    );
   }
 
   function onEditorCursor(path: string, head: number, scrollTop: number, line: number, column: number, firstVisible: number) {
@@ -994,8 +1047,9 @@
       const formatter = formatterFor(tab.languageId);
       if (formatter) {
         try {
-          const formatted = await formatter.format(tab.content);
-          if (formatted !== tab.content) {
+          const before = tab.content;
+          const formatted = await formatter.format(before);
+          if (formatted !== before && tab.content === before) {
             tab.content = formatted;
             bump(tab.path, "preserve");
           }
@@ -1004,16 +1058,23 @@
         }
       }
     }
-    if (tab.content !== tab.savedContent) {
+    const content = tab.content;
+    const path = tab.path;
+    if (content !== tab.savedContent) {
       try {
-        await historyRecord(tab.path, tab.savedContent);
+        await historyRecord(path, tab.savedContent);
       } catch (error) {
         report(errorMessage(error), true);
       }
     }
-    await writeFile(tab.path, tab.content);
-    tab.savedContent = tab.content;
-    await rememberStamp(tab.path);
+    savingPaths.add(path);
+    try {
+      await writeFile(path, content);
+      tab.savedContent = content;
+      await rememberStamp(path);
+    } finally {
+      savingPaths.delete(path);
+    }
     if (reloadRequest?.path === tab.path) {
       const current = reloadRequest;
       reloadRequest = null;
@@ -1054,8 +1115,13 @@
       return;
     }
     try {
-      const formatted = await formatter.format(tab.content);
-      if (formatted !== tab.content) {
+      const before = tab.content;
+      const formatted = await formatter.format(before);
+      if (tab.content !== before) {
+        report("The file changed while formatting. Format it again.", true);
+        return;
+      }
+      if (formatted !== before) {
         tab.content = formatted;
         bump(tab.path, "preserve");
       }
@@ -1151,6 +1217,25 @@
       { id: "edit.format", title: "Format Document", run: () => void formatActive() },
       { id: "edit.comment", title: "Toggle Comment", run: () => void runEdit("comment") },
       { id: "edit.duplicate", title: "Duplicate Line", run: () => void runEdit("duplicate") },
+      { id: "edit.deleteLine", title: "Delete Line", run: () => void runEdit("deleteLine") },
+      { id: "edit.copyLineUp", title: "Copy Line Up", run: () => void runEdit("copyLineUp") },
+      { id: "edit.copyLineDown", title: "Copy Line Down", run: () => void runEdit("copyLineDown") },
+      { id: "edit.moveUp", title: "Move Line Up", run: () => void runEdit("moveUp") },
+      { id: "edit.moveDown", title: "Move Line Down", run: () => void runEdit("moveDown") },
+      { id: "edit.insertLineBelow", title: "Insert Line Below", run: () => void runEdit("insertLineBelow") },
+      { id: "edit.insertLineAbove", title: "Insert Line Above", run: () => void runEdit("insertLineAbove") },
+      { id: "edit.joinLines", title: "Join Lines", run: () => void runEdit("joinLines") },
+      { id: "edit.addCursorAbove", title: "Add Cursor Above", run: () => void runEdit("addCursorAbove") },
+      { id: "edit.addCursorBelow", title: "Add Cursor Below", run: () => void runEdit("addCursorBelow") },
+      { id: "edit.selectNext", title: "Add Next Occurrence to Selection", run: () => void runEdit("selectNext") },
+      { id: "edit.selectAllOccurrences", title: "Select All Occurrences", run: () => void runEdit("selectAllOccurrences") },
+      { id: "edit.selectLine", title: "Select Line", run: () => void runEdit("selectLine") },
+      { id: "edit.expandSelection", title: "Expand Selection", run: () => void runEdit("expandSelection") },
+      { id: "edit.shrinkSelection", title: "Shrink Selection", run: () => void runEdit("shrinkSelection") },
+      { id: "edit.jumpToBracket", title: "Go to Matching Bracket", run: () => void runEdit("jumpToBracket") },
+      { id: "edit.cursorUndo", title: "Undo Cursor Position", run: () => void runEdit("cursorUndo") },
+      { id: "edit.foldAll", title: "Fold All", run: () => void runEdit("foldAll") },
+      { id: "edit.unfoldAll", title: "Unfold All", run: () => void runEdit("unfoldAll") },
       { id: "debug.start", title: "Start Debugging", run: () => void startDebugging() },
       { id: "debug.breakpoint", title: "Toggle Breakpoint", run: () => focusedPath && toggleBreakpoint(focusedPath, caretLine) },
       { id: "debug.stepOver", title: "Step Over", run: () => void stepDebugging("over") },
@@ -1654,12 +1739,22 @@
     tab.savedContent = text;
     if (activePath === path || secondaryPath === path) bump(path, "preserve");
     await rememberStamp(path);
-    await syncDocument(tab, "open");
+    await syncDocument(tab, documentVersions.has(path) ? "change" : "open");
   }
 
   async function pollStamps() {
-    if (reloadRequest) return;
+    if (reloadRequest || polling) return;
+    polling = true;
+    try {
+      await checkStamps();
+    } finally {
+      polling = false;
+    }
+  }
+
+  async function checkStamps() {
     for (const tab of [...tabs]) {
+      if (savingPaths.has(tab.path)) continue;
       let modified = 0;
       try {
         modified = (await fileStamp(tab.path)).modifiedMs;
@@ -1684,7 +1779,8 @@
   }
 
   async function flushDocument(path: string) {
-    clearTimeout(changeTimer);
+    clearTimeout(changeTimers.get(path));
+    changeTimers.delete(path);
     const tab = tabs.find((item) => item.path === path);
     if (!tab || tab.imageUrl) return;
     await syncDocument(tab, documentVersions.has(tab.path) ? "change" : "open");
@@ -2304,9 +2400,18 @@
     for (const tab of tabs) {
       const moved = retargetPath(tab.path, from, to);
       if (moved !== tab.path) {
-        views.delete(tab.path);
+        const previous = tab.path;
+        views.delete(previous);
+        stamps.delete(previous);
+        clearTimeout(autoSaveTimers.get(previous));
+        autoSaveTimers.delete(previous);
+        clearTimeout(changeTimers.get(previous));
+        changeTimers.delete(previous);
+        const closing = { path: previous, languageId: tab.languageId, content: tab.content };
         tab.path = moved;
         tab.name = fileName(moved);
+        void syncDocument(closing, "close").then(() => syncDocument(tab, "open"));
+        void rememberStamp(moved);
       }
     }
     if (activePath) activePath = retargetPath(activePath, from, to);
@@ -2859,7 +2964,32 @@
 
   onMount(() => {
     let detachClose: (() => void) | undefined;
+    let pointerTarget: Element | null = null;
+    const onPointer = (event: PointerEvent) => {
+      pointerTarget = event.target instanceof Element ? event.target : null;
+    };
+    const scopedSelectAll = (event: KeyboardEvent) => {
+      const commandKey = event.ctrlKey || event.metaKey;
+      if (!commandKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== "a") return false;
+      const focused = document.activeElement;
+      if (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement || (focused instanceof HTMLElement && focused.isContentEditable)) {
+        return false;
+      }
+      event.preventDefault();
+      const region =
+        (focused instanceof Element ? focused.closest("[data-selectable], .qe-hover, .qe-signature") : null) ??
+        pointerTarget?.closest("[data-selectable], .qe-hover, .qe-signature");
+      if (region && region.isConnected) {
+        const range = document.createRange();
+        range.selectNodeContents(region);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      }
+      return true;
+    };
     const onKey = (event: KeyboardEvent) => {
+      if (scopedSelectAll(event)) return;
       const chord = eventChord(event);
       if (!chord) return;
       const command = commandForChord(resolveBindings(settings.keybindings, extensionBindings), chord);
@@ -2869,6 +2999,7 @@
       runWindowCommand(command);
     };
     window.addEventListener("keydown", onKey, true);
+    window.addEventListener("pointerdown", onPointer, true);
     const stopDebugEvents: (() => void)[] = [];
     void Promise.all([
       listen<{ text: string }>("debug-output", (event) => {
@@ -2961,12 +3092,13 @@
       dropListening = false;
       stopDebugEvents.forEach((unlisten) => unlisten());
       window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerdown", onPointer, true);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("error", onWindowError);
       window.removeEventListener("unhandledrejection", onRejection);
       window.clearInterval(stampTimer);
-      clearTimeout(changeTimer);
-      clearTimeout(autoSaveTimer);
+      for (const timer of changeTimers.values()) clearTimeout(timer);
+      for (const timer of autoSaveTimers.values()) clearTimeout(timer);
       detachClose?.();
       unlistenDrop?.();
     };
@@ -3038,6 +3170,27 @@
     class:explorer-hidden={!settings.showExplorer}
     style:--sidebar-width={`${settings.sidebarWidth}px`}
   >
+    <nav class="rail" aria-label="Side bar views">
+      {#each sideModes as mode (mode.id)}
+        <button
+          type="button"
+          aria-pressed={settings.showExplorer && sidebarMode === mode.id}
+          aria-label={mode.label}
+          title={mode.label}
+          onclick={() => chooseSideMode(mode.id)}
+        >
+          <mode.icon size={19} strokeWidth={1.75} />
+          {#if mode.id === "changes" && gitChanges.length > 0}
+            <span class="rail-badge">{gitChanges.length > 99 ? "99+" : gitChanges.length}</span>
+          {/if}
+        </button>
+      {/each}
+      <span class="rail-spacer"></span>
+      <button type="button" aria-label="Settings" title="Settings" onclick={() => (settingsOpen = true)}>
+        <SettingsIcon size={19} strokeWidth={1.75} />
+      </button>
+    </nav>
+
     {#if settings.showExplorer}
       <aside
         class="sidebar"
@@ -3070,13 +3223,6 @@
           if (!(next instanceof Node) || !event.currentTarget.contains(next)) dropTarget = null;
         }}
       >
-        <div class="side-modes">
-          <button type="button" aria-pressed={sidebarMode === "files"} onclick={() => (sidebarMode = "files")}><Files size={14} /> Files</button>
-          <button type="button" aria-pressed={sidebarMode === "changes"} onclick={() => (sidebarMode = "changes")}><GitBranch size={14} /> Changes</button>
-          <button type="button" aria-pressed={sidebarMode === "outline"} onclick={() => (sidebarMode = "outline")}><ListTree size={14} /> Outline</button>
-          <button type="button" aria-pressed={sidebarMode === "debug"} onclick={() => (sidebarMode = "debug")}><Bug size={14} /> Debug</button>
-          <button type="button" aria-pressed={sidebarMode === "extensions"} onclick={() => (sidebarMode = "extensions")}><Puzzle size={14} /> Extensions</button>
-        </div>
         {#if sidebarMode === "files"}
           <div class="side-title">
             {#if rootPath}
@@ -3095,7 +3241,7 @@
                 <span>{fileName(rootPath)}</span>
               </button>
             {:else}
-              <span class="side-name">Explorer</span>
+              <h2 class="side-heading"><span>Explorer</span></h2>
             {/if}
             <span class="side-actions">
               {#if rootPath}
@@ -3110,6 +3256,10 @@
                 <FolderPlus size={14} />
               </button>
             </span>
+          </div>
+        {:else}
+          <div class="side-title">
+            <h2 class="side-heading"><span>{sideModes.find((mode) => mode.id === sidebarMode)?.label}</span></h2>
           </div>
         {/if}
         <div class="tree-scroll">
@@ -3215,7 +3365,10 @@
               {draggingPath}
             />
           {:else if !rootPath}
-            <p class="hint">Open a folder to browse files.</p>
+            <div class="side-empty">
+              <p>Open a folder to browse its files, see changes and search across it.</p>
+              <button type="button" class="ui-button primary" onclick={() => void openFolder()}><FolderOpen size={14} /> Open Folder</button>
+            </div>
           {/if}
         </div>
       </aside>
@@ -3229,6 +3382,7 @@
     {/if}
 
     <section class="main">
+      <div class="sheet editor-sheet">
       <TabBar
         tabs={tabs.map((tab) => ({
           path: tab.path,
@@ -3253,7 +3407,7 @@
             {#if editorCrumbs.length > 0}
               <nav class="crumbs" aria-label="Breadcrumbs">
                 {#each editorCrumbs as crumb, index (`${crumb.line}:${crumb.name}:${index}`)}
-                  {#if index > 0}<span class="crumb-sep">›</span>{/if}
+                  {#if index > 0}<span class="crumb-sep"><ChevronRight size={12} /></span>{/if}
                   <button type="button" onclick={() => jumpToLine(crumb.line)}>{crumb.name}</button>
                 {/each}
               </nav>
@@ -3316,23 +3470,42 @@
         {:else if sessionReady}
           <div class="welcome">
             <div class="welcome-card">
-              <h2>Quark</h2>
-              <p>{rootPath ? fileName(rootPath) : "Open a folder or file to start editing."}</p>
+              <div class="welcome-hero">
+                <QuarkMark size={56} />
+                <div>
+                  <h2>{rootPath ? fileName(rootPath) : "Quark"}</h2>
+                  <p>{rootPath ? "Pick a file from the explorer, or jump straight to one." : "Open a folder or a file to start editing."}</p>
+                </div>
+              </div>
               <div class="welcome-actions">
-                <button type="button" class="welcome-open" onclick={() => void openFolder()}><FolderOpen size={14} /> Open Folder</button>
-                <button type="button" class="welcome-open" onclick={() => void openSingleFile()}><File size={14} /> Open File</button>
+                {#if rootPath}
+                  <button type="button" class="welcome-open" onclick={() => void quickOpen()}>
+                    <FileSearch size={18} />
+                    <span class="welcome-open-copy">Go to file<small>Search files in {fileName(rootPath)}</small></span>
+                    <kbd>{resolvedBindings["file.quickOpen"] ?? "Ctrl+P"}</kbd>
+                  </button>
+                {:else}
+                  <button type="button" class="welcome-open" onclick={() => void openFolder()}>
+                    <FolderOpen size={18} />
+                    <span class="welcome-open-copy">Open folder<small>Browse and edit a project</small></span>
+                  </button>
+                {/if}
+                <button type="button" class="welcome-open" onclick={() => void openSingleFile()}>
+                  <File size={18} />
+                  <span class="welcome-open-copy">Open file<small>Edit a single file</small></span>
+                </button>
               </div>
               <div class="welcome-columns">
                 <section>
                   <h3>Recent folders</h3>
                   {#if recentFolderItems.length === 0}
-                    <p class="welcome-empty">No recent folders</p>
+                    <p class="welcome-empty">Folders you open will show up here.</p>
                   {:else}
                     <ul>
                       {#each recentFolderItems as folder (folder.path)}
                         <li>
                           <button type="button" onclick={() => void openWorkspace(folder.path)}>
-                            <FolderOpen size={14} />
+                            <FolderOpen size={15} />
                             <span class="welcome-copy">
                               <span>{folder.label}</span>
                               <span class="welcome-path">{folder.path}</span>
@@ -3346,13 +3519,13 @@
                 <section>
                   <h3>Recent files</h3>
                   {#if recentFileItems.length === 0}
-                    <p class="welcome-empty">No recent files</p>
+                    <p class="welcome-empty">Files you open will show up here.</p>
                   {:else}
                     <ul>
                       {#each recentFileItems as file (file.path)}
                         <li>
                           <button type="button" onclick={() => void openRecentFile(file.path)}>
-                            <File size={14} />
+                            <File size={15} />
                             <span class="welcome-copy">
                               <span>{file.label}</span>
                               <span class="welcome-path">{file.path}</span>
@@ -3363,6 +3536,9 @@
                     </ul>
                   {/if}
                 </section>
+              </div>
+              <div class="welcome-keys">
+                <span><Command size={13} /> Command palette <kbd>{resolvedBindings["view.palette"] ?? "Ctrl+Shift+P"}</kbd></span>
               </div>
             </div>
           </div>
@@ -3417,8 +3593,9 @@
           </div>
         {/if}
         {#if markdownHtml}
-          <article class="markdown-preview" aria-label="Markdown preview">{@html markdownHtml}</article>
+          <article class="markdown-preview" aria-label="Markdown preview" data-selectable>{@html markdownHtml}</article>
         {/if}
+      </div>
       </div>
       {#if settings.showTerminal}
         <div
@@ -3430,13 +3607,28 @@
         ></div>
       {/if}
       <div
-        class="terminal-pane"
+        class="sheet terminal-pane"
         class:collapsed={!settings.showTerminal}
         style:height={settings.showTerminal ? `${settings.terminalHeight}px` : "0px"}
       >
-        <div class="bottom-tabs">
-          <button type="button" aria-pressed={bottomMode === "terminal"} onclick={() => (bottomMode = "terminal")}>Terminal</button>
-          <button type="button" aria-pressed={bottomMode === "output"} onclick={() => (bottomMode = "output")}>Debug output</button>
+        <div class="panel-head">
+          <div class="bottom-tabs" role="tablist" aria-label="Panel">
+            <button type="button" role="tab" aria-selected={bottomMode === "terminal"} onclick={() => (bottomMode = "terminal")}>
+              <SquareTerminal size={14} /> Terminal
+            </button>
+            <button type="button" role="tab" aria-selected={bottomMode === "output"} onclick={() => (bottomMode = "output")}>
+              <ScrollText size={14} /> Debug output
+            </button>
+          </div>
+          <button
+            type="button"
+            class="icon-button"
+            aria-label="Hide panel"
+            title="Hide panel"
+            onclick={() => updateSettings({ ...settings, showTerminal: false })}
+          >
+            <X size={14} />
+          </button>
         </div>
         <div class="bottom-body">
           <div class:bottom-hidden={bottomMode !== "terminal"}>
@@ -3460,28 +3652,35 @@
   </div>
 
   <footer class="status">
+    {#if gitBranch}
+      <button type="button" class="status-button" title="Source control" onclick={() => chooseSideMode("changes")}>
+        <GitBranch size={13} /> {gitBranch}
+      </button>
+    {/if}
+    <button type="button" class="problems" title="Problems" onclick={() => (problemsOpen = true)}>
+      {#if !active || !serverFamily(active.languageId) || missingServers[serverFamily(active.languageId)!]}
+        <CircleAlert size={13} /> No diagnostics
+      {:else}
+        {@const errors = activeDiagnostics.filter((item) => item.severity === 1).length}
+        {@const warnings = activeDiagnostics.filter((item) => item.severity === 2).length}
+        <span class="count" class:has-errors={errors > 0}><CircleX size={13} /> {errors}</span>
+        <span class="count" class:has-warnings={warnings > 0}><TriangleAlert size={13} /> {warnings}</span>
+      {/if}
+    </button>
+    <span class="path">{active?.path ?? rootPath ?? ""}</span>
+    <span class="status-text" class:error={statusIsError}>{status}</span>
+    {#if active && !active.imageUrl}
+      <span class="status-item"><TextCursor size={13} /> Ln {caretLine}, Col {caretColumn}</span>
+      <span class="status-item"><Pilcrow size={13} /> {lineEnding(active.content)}</span>
+      <span class="status-item"><Type size={13} /> UTF-8</span>
+      {#if active.readOnly}<span class="status-item"><Lock size={13} /> Read-only</span>{/if}
+    {/if}
     {#if active}
-      <span class="status-item">
-        {#if active.imageUrl}<Image size={14} />{:else}<FileCode size={14} />{/if}
+      <span class="status-item lang">
+        {#if active.imageUrl}<Image size={13} />{:else}<FileCode size={13} />{/if}
         {active.imageUrl ? "Image" : active.languageName}
       </span>
     {/if}
-    <span class="path">{active?.path ?? rootPath ?? "No folder open"}</span>
-    {#if active && !active.imageUrl}
-      <span class="status-item"><TextCursor size={14} /> Ln {caretLine}, Col {caretColumn}</span>
-      <span class="status-item"><Pilcrow size={14} /> {lineEnding(active.content)}</span>
-      <span class="status-item"><Type size={14} /> UTF-8</span>
-      {#if active.readOnly}<span class="status-item"><Lock size={14} /> Read-only</span>{/if}
-    {/if}
-    <button type="button" class="problems" onclick={() => (problemsOpen = true)}>
-      <CircleAlert size={14} />
-      {#if !active || !serverFamily(active.languageId) || missingServers[serverFamily(active.languageId)!]}
-        No diagnostics
-      {:else}
-        {activeDiagnostics.filter((item) => item.severity === 1).length} errors,
-        {activeDiagnostics.filter((item) => item.severity === 2).length} warnings
-      {/if}
-    </button>
     {#if rootPath && (hasHtml || livePort)}
       <button
         type="button"
@@ -3490,11 +3689,10 @@
         title={livePort ? `Stop the live server on port ${livePort}` : "Start a live server and open it in the browser"}
         onclick={() => void toggleLive()}
       >
-        <Radio size={14} />
-        {livePort ? `Port ${livePort}` : "Go Live"}
+        {#if !livePort}<Radio size={13} />{/if}
+        {livePort ? `Live on ${livePort}` : "Go Live"}
       </button>
     {/if}
-    <span class="status-text" class:error={statusIsError}>{status}</span>
   </footer>
   {#if updateBubble && updateOffer && !updateDialog && !updateManual}
     <UpdateBubble version={updateOffer.latest} onUpdate={startUpdate} onDismiss={dismissUpdate} />
@@ -3552,7 +3750,7 @@
     style:left={`${treeMenu.x}px`}
     style:top={`${treeMenu.y}px`}
   >
-    <button type="button" role="menuitem" onclick={() => copyTreePath(treeMenu?.path ?? "")}>Copy Path</button>
+    <button type="button" role="menuitem" onclick={() => copyTreePath(treeMenu?.path ?? "")}><ClipboardCopy size={15} /> Copy Path</button>
     <button
       type="button"
       role="menuitem"
@@ -3562,7 +3760,7 @@
         treeMenu = null;
         if (path) askRename(path);
       }}
-    >Rename</button>
+    ><PencilLine size={15} /> Rename</button>
     <button
       type="button"
       role="menuitem"
@@ -3574,8 +3772,9 @@
           nameRequest = { kind: "duplicate", path };
         }
       }}
-    >Duplicate</button>
-    <button type="button" role="menuitem" onclick={() => treeMenu && void deleteTreePath(treeMenu.path, treeMenu.isDir)}>Delete</button>
+    ><CopyPlus size={15} /> Duplicate</button>
+    <div class="menu-separator" role="separator"></div>
+    <button type="button" role="menuitem" class="danger" onclick={() => treeMenu && void deleteTreePath(treeMenu.path, treeMenu.isDir)}><Trash2 size={15} /> Delete</button>
   </div>
 {/if}
 

@@ -683,15 +683,23 @@ fn start_node(
             }
         }
     });
-    let url = url_rx.recv_timeout(Duration::from_secs(8)).map_err(|_| {
+    let fail = |child: &mut Child, message: String| {
         let _ = child.kill();
-        "node did not start the inspector".to_string()
-    })??;
+        let _ = child.wait();
+        message
+    };
+    let url = match url_rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(Ok(url)) => url,
+        Ok(Err(error)) => return Err(fail(&mut child, error)),
+        Err(_) => return Err(fail(&mut child, "node did not start the inspector".to_string())),
+    };
     if !inspector_url_allowed(&url) {
-        let _ = child.kill();
-        return Err("node did not start the inspector".to_string());
+        return Err(fail(&mut child, "node did not start the inspector".to_string()));
     }
-    let (socket, _) = tungstenite::connect(&url).map_err(|err| err.to_string())?;
+    let (socket, _) = match tungstenite::connect(&url) {
+        Ok(connected) => connected,
+        Err(error) => return Err(fail(&mut child, error.to_string())),
+    };
     if let MaybeTlsStream::Plain(tcp) = socket.get_ref() {
         let _ = tcp.set_read_timeout(Some(Duration::from_millis(80)));
     }
@@ -1277,6 +1285,7 @@ fn read_body(reader: &mut BufReader<impl Read>) -> Option<Vec<u8>> {
 }
 
 fn hidden_command(program: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(program);
     #[cfg(windows)]
     command.creation_flags(0x08000000);

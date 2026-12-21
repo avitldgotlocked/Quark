@@ -4,7 +4,7 @@ import { defaultBindings, normalizeChord } from "./keybindings";
 export type ShellChoice = "powershell" | "cmd" | "bash" | "sh" | "zsh";
 export type SidebarSide = "left" | "right";
 
-export const DEFAULT_FONT_FAMILY = "Consolas, ui-monospace, monospace";
+export const DEFAULT_FONT_FAMILY = "\"JetBrains Mono\", \"Cascadia Code\", Consolas, ui-monospace, monospace";
 const FONT_FAMILY = /^[A-Za-z0-9 ,'"-]{1,80}$/;
 
 export type Settings = {
@@ -36,7 +36,7 @@ export const defaultSettings: Settings = {
   showExplorer: true,
   sidebarSide: "left",
   showTerminal: false,
-  sidebarWidth: 408,
+  sidebarWidth: 288,
   terminalHeight: 200,
   shell: defaultShell(),
   theme: "one-dark",
@@ -132,7 +132,7 @@ export function normalizeSettings(input: unknown): Settings {
 }
 
 export function clampSidebarWidth(width: number): number {
-  return Math.min(640, Math.max(408, Math.round(width)));
+  return Math.min(640, Math.max(220, Math.round(width)));
 }
 
 export function clampTerminalHeight(height: number): number {
@@ -168,8 +168,8 @@ function rulerColumnOrDefault(value: unknown): number {
 }
 
 function sidebarWidthOrDefault(value: unknown): number {
-  if (value === 520) return defaultSettings.sidebarWidth;
-  return numberOrDefault(value, defaultSettings.sidebarWidth, 408, 640);
+  if (value === 520 || value === 408) return defaultSettings.sidebarWidth;
+  return numberOrDefault(value, defaultSettings.sidebarWidth, 220, 640);
 }
 
 function numberOrDefault(value: unknown, fallback: number, min: number, max: number): number {

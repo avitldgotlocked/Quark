@@ -54,12 +54,14 @@ pub struct LspHandle {
 
 pub struct LspManager {
     sessions: HashMap<String, LspSession>,
+    versions: Mutex<HashMap<String, i64>>,
 }
 
 impl LspManager {
     pub fn new() -> Self {
         Self {
             sessions: HashMap::new(),
+            versions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -67,6 +69,9 @@ impl LspManager {
         for (_, mut session) in self.sessions.drain() {
             let _ = session.child.kill();
             let _ = session.child.wait();
+        }
+        if let Ok(mut versions) = self.versions.lock() {
+            versions.clear();
         }
     }
 
@@ -87,6 +92,16 @@ impl LspManager {
             }
             Err(error) => return Err(error),
         };
+        if let Some(session) = self.sessions.get_mut(server) {
+            if matches!(session.child.try_wait(), Ok(Some(_))) {
+                if let Some(mut dead) = self.sessions.remove(server) {
+                    let _ = dead.child.wait();
+                }
+                if let Ok(mut versions) = self.versions.lock() {
+                    versions.clear();
+                }
+            }
+        }
         if !self.sessions.contains_key(server) {
             let session = spawn_session(app, root, server, &program)?;
             if let Err(error) = wait_ready(&session) {
@@ -98,6 +113,9 @@ impl LspManager {
             self.sessions.insert(server.to_string(), session);
         }
         let session = self.sessions.get(server).expect("session was inserted");
+        if let Ok(mut versions) = self.versions.lock() {
+            versions.insert(path.to_string(), version);
+        }
         send_notification(
             &session.stdin,
             "textDocument/didOpen",
@@ -123,6 +141,13 @@ impl LspManager {
         let Some(session) = self.sessions.get(server_key(language)?) else {
             return Ok(());
         };
+        if let Ok(mut versions) = self.versions.lock() {
+            let latest = versions.entry(path.to_string()).or_insert(0);
+            if version <= *latest {
+                return Ok(());
+            }
+            *latest = version;
+        }
         send_notification(
             &session.stdin,
             "textDocument/didChange",
@@ -151,6 +176,9 @@ impl LspManager {
         let Some(session) = self.sessions.get(server_key(language)?) else {
             return Ok(());
         };
+        if let Ok(mut versions) = self.versions.lock() {
+            versions.remove(path);
+        }
         send_notification(
             &session.stdin,
             "textDocument/didClose",
@@ -321,9 +349,18 @@ fn read_messages(
             if method == "textDocument/publishDiagnostics" {
                 emit_diagnostics(&app, &message);
             } else if let Some(id) = message.get("id").cloned() {
+                let result = if method == "workspace/configuration" {
+                    let count = message
+                        .pointer("/params/items")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    Value::Array(vec![Value::Null; count])
+                } else {
+                    Value::Null
+                };
                 let _ = send_message(
                     &stdin,
-                    json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+                    json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 );
             }
         }
@@ -548,7 +585,7 @@ fn language_id(language: &str) -> &str {
 }
 
 fn path_to_uri(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
+    let text = encode_uri_path(&path.to_string_lossy().replace('\\', "/"));
     if let Some(rest) = text.strip_prefix("//") {
         format!("file://{rest}")
     } else if text.starts_with('/') {
@@ -556,6 +593,18 @@ fn path_to_uri(path: &Path) -> String {
     } else {
         format!("file:///{text}")
     }
+}
+
+fn encode_uri_path(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn uri_to_path(uri: &str) -> String {
@@ -610,4 +659,17 @@ fn cargo_bin(file_name: &str) -> Option<PathBuf> {
         .into_iter()
         .map(|dir| dir.join(file_name))
         .find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uris_are_encoded_and_round_trip() {
+        let path = "/home/me/My Project/#1/100%.rs";
+        let uri = path_to_uri(Path::new(path));
+        assert_eq!(uri, "file:///home/me/My%20Project/%231/100%25.rs");
+        assert_eq!(uri_to_path(&uri), path);
+    }
 }

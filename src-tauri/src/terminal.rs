@@ -111,6 +111,10 @@ impl TerminalManager {
         let mut command = CommandBuilder::new(program.program);
         command.args(program.args);
         command.cwd(&directory);
+        if !cfg!(windows) {
+            command.env("TERM", "xterm-256color");
+            command.env("COLORTERM", "truecolor");
+        }
         let child = pair
             .slave
             .spawn_command(command)
@@ -165,11 +169,12 @@ impl TerminalManager {
     }
 
     pub fn close(&mut self, id: u64) -> Result<(), String> {
-        let mut session = self
-            .sessions
-            .remove(&id)
-            .ok_or_else(|| "no such terminal".to_string())?;
-        session.child.kill().map_err(|err| err.to_string())
+        let Some(mut session) = self.sessions.remove(&id) else {
+            return Ok(());
+        };
+        let _ = session.child.kill();
+        let _ = session.child.wait();
+        Ok(())
     }
 }
 

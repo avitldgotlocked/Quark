@@ -1,6 +1,7 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -57,7 +58,13 @@ impl HistoryStore {
     }
 
     fn bucket(&self, path: &str) -> PathBuf {
-        self.root.join(URL_SAFE_NO_PAD.encode(path.as_bytes()))
+        let encoded = URL_SAFE_NO_PAD.encode(path.as_bytes());
+        if encoded.len() <= 200 {
+            return self.root.join(encoded);
+        }
+        let digest = Sha256::digest(path.as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        self.root.join(format!("sha256-{hex}"))
     }
 }
 

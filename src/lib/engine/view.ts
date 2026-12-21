@@ -2,6 +2,7 @@ import expandAbbreviation from "emmet";
 import { lspRequest } from "$lib/api";
 import { commandForChord, editorCommands, eventChord } from "$lib/keybindings";
 import { pathToUri } from "$lib/lsp/uri";
+import { copyLines, deleteLines, indentDeleteStart, insertLine, joinLines, type Change } from "./commands";
 import { diagnosticsFromReport, mergeDiagnostics, type ReportedDiagnostic } from "./diagnostics";
 import { Document } from "./document";
 import {
@@ -9,7 +10,6 @@ import {
   commonEdit,
   enterEdit,
   foldableLines,
-  hasNestedLine,
   htmlClosingTag,
   indentUnit,
   markerFold,
@@ -21,9 +21,22 @@ import {
   toggleCommentText,
   type FoldRange,
 } from "./edit";
-import { History } from "./history";
+import { HeightMap } from "./heightmap";
+import { History, type HistoryKind, type HistoryResult } from "./history";
 import { jsonDiagnostics } from "./languages/json";
 import { tokenizerFor } from "./languages";
+import {
+  caretFromPoint,
+  caretRect,
+  clientRectsBetween,
+  domPoint,
+  expandTabs,
+  localFromDom,
+  measureWidth,
+  offsetFromX,
+  visualLines,
+} from "./measure";
+import { AutoScroller, type DragState } from "./pointer";
 import {
   acceptCompletion,
   completionFromLsp,
@@ -49,27 +62,40 @@ import {
   type SearchQuery,
 } from "./search";
 import {
+  addCursorVertical,
   addRange,
+  clampSelection,
+  collapseToPrimary,
+  expandSelection,
+  extendByUnit,
+  lineRangeAt,
+  mapSelection,
   moveByCharacter,
   moveByWord,
   moveToDocumentEdge,
   moveToLineEdge,
   moveVertical,
+  normalizeSelection,
   primaryRange,
   rangeEdges,
   rectangularSelection,
+  sameSelection,
   selectAll,
-  selectLine,
   selectionOf,
-  selectionText,
-  selectWord,
+  selectionPieces,
+  smartHome,
+  unitRangeAt,
+  wordRangeAt,
+  wordStep,
+  type Range,
   type Selection,
+  type SelectionUnit,
 } from "./selection";
 import { expandTemplate, snippetsFor } from "./snippets";
 import { colorsInCss, formatColor, hsvToRgb, parseColor, rgbToHsv, rgbaCss, type ColorForm, type ParsedColor } from "./color";
 import { behaviorOf, copyTokenState, startTokenState, tokenizeLine, type LanguageBehavior, type TokenSpan, type TokenState, type Tokenizer } from "./stream";
-import { columnOf, stepBackward } from "./text";
-import { viewportFromHeights } from "./viewport";
+import { columnOf, stepBackward, stepForward } from "./text";
+
 
 export type EngineTheme = {
   editorBackground: string;
@@ -139,7 +165,52 @@ const COMMANDS: Record<string, string> = {
   "edit.foldAll": "foldAll",
   "edit.unfoldAll": "unfoldAll",
   "edit.complete": "complete",
+  "edit.deleteLine": "deleteLine",
+  "edit.copyLineUp": "copyLineUp",
+  "edit.copyLineDown": "copyLineDown",
+  "edit.insertLineBelow": "insertLineBelow",
+  "edit.insertLineAbove": "insertLineAbove",
+  "edit.addCursorAbove": "addCursorAbove",
+  "edit.addCursorBelow": "addCursorBelow",
+  "edit.selectAllOccurrences": "selectAllOccurrences",
+  "edit.selectLine": "selectLine",
+  "edit.expandSelection": "expandSelection",
+  "edit.shrinkSelection": "shrinkSelection",
+  "edit.jumpToBracket": "jumpToBracket",
+  "edit.joinLines": "joinLines",
+  "edit.cursorUndo": "cursorUndo",
+  "edit.scrollLineUp": "scrollLineUp",
+  "edit.scrollLineDown": "scrollLineDown",
+  "edit.indent": "indent",
+  "edit.outdent": "outdent",
 };
+
+const REPEATABLE = new Set([
+  "moveUp",
+  "moveDown",
+  "deleteLine",
+  "copyLineUp",
+  "copyLineDown",
+  "insertLineBelow",
+  "insertLineAbove",
+  "addCursorAbove",
+  "addCursorBelow",
+  "selectNext",
+  "expandSelection",
+  "shrinkSelection",
+  "joinLines",
+  "cursorUndo",
+  "scrollLineUp",
+  "scrollLineDown",
+  "indent",
+  "outdent",
+  "findNext",
+  "findPrevious",
+]);
+
+type RowRecord = { el: HTMLElement; code: HTMLElement; key: string };
+type Clip = { text: string; pieces: string[]; linewise: boolean };
+type SelectionOptions = { scroll?: boolean; keepGoals?: boolean; keepStack?: boolean; recordCursor?: boolean };
 
 export class EngineView {
   readonly root: HTMLElement;
@@ -147,6 +218,8 @@ export class EngineView {
   private readonly scroller: HTMLElement;
   private readonly space: HTMLElement;
   private readonly windowPane: HTMLElement;
+  private readonly selectionLayer: HTMLElement;
+  private readonly caretLayer: HTMLElement;
   private readonly input: HTMLTextAreaElement;
   private readonly findBar: HTMLElement;
   private readonly findInput: HTMLInputElement;
@@ -164,7 +237,7 @@ export class EngineView {
   private selection: Selection = selectionOf(0);
   private options: EngineOptions;
   private handlers: EngineHandlers;
-  private goal: number | null = null;
+  private goals: number[] | null = null;
   private query: SearchQuery = { search: "", replace: "", caseSensitive: false, regexp: false, wholeWord: false };
   private folds: Fold[] = [];
   private providedFolds: Fold[] = [];
@@ -173,23 +246,25 @@ export class EngineView {
   private snippet: { stops: number[]; index: number } | null = null;
   private snippetNav = false;
   private syncingInput = false;
-  private inputLine: { from: number; text: string } | null = null;
   private rectangular = false;
   private rectHold = false;
   private rectAnchorColumn = 0;
   private rectHeadColumn = 0;
   private semantic: { from: number; to: number; type: string }[] = [];
-  private bracketDepth = new Map<number, number>();
-  private skipBrackets: Uint8Array | null = null;
-  private markedLines: number[] = [];
   private currentMatch: { from: number; to: number } | null = null;
   private formatting = false;
   private semanticTimer = 0;
-  private heights: number[] = [];
+  private heights: HeightMap;
   private states: TokenState[] = [];
+  private depths: number[] = [];
+  private rows = new Map<number, RowRecord>();
   private dirty = 1;
   private composing = false;
-  private drag: { mode: "caret" | "rect" | "extend"; line: number; column: number; offset: number } | null = null;
+  private drag: DragState | null = null;
+  private dragPointer: { x: number; y: number } | null = null;
+  private readonly autoScroll: AutoScroller;
+  private clicks = { count: 0, time: 0, x: 0, y: 0 };
+  private dropCaret: HTMLElement | null = null;
   private completions: CompletionItem[] = [];
   private completionIndex = 0;
   private completionAt = 0;
@@ -213,16 +288,29 @@ export class EngineView {
   private colorLabel = "";
   private colorSession = false;
   private colorApplying = false;
-  private measuring = false;
   private path = "";
-  private typedAt = 0;
   private languageSerial = 0;
+  private trackedHeads: number[] | null = null;
+  private expandStack: Selection[] = [];
+  private cursorHistory: Selection[] = [];
+  private clip: Clip | null = null;
+  private focused = false;
+  private paintedScroll = { top: -1, left: -1 };
+  private searchCache: { key: string; matches: { from: number; to: number }[] } | null = null;
+  private syntaxCache: { version: number; marks: Diagnostic[] } | null = null;
+  private reportCache: { version: number; source: readonly ReportedDiagnostic[]; marks: Diagnostic[] } | null = null;
+  private bracketCache: { version: number; head: number; result: { from: number; to: number } | null } | null = null;
+  private minimapKey = "";
+  private codeLeft = 0;
+  private codeLeftKey = "";
+  private wordSelected = false;
 
   constructor(parent: HTMLElement, text: string, options: EngineOptions, handlers: EngineHandlers) {
     this.options = options;
     this.handlers = handlers;
     this.doc = new Document(text);
     this.path = options.path;
+    this.heights = new HeightMap(this.doc.lineCount, this.lineHeight());
     this.root = element("div", "qe");
     this.findBar = element("div", "quark-find");
     this.findInput = field("Find");
@@ -234,19 +322,26 @@ export class EngineView {
     this.scrollDOM = this.scroller;
     this.space = element("div", "qe-space");
     this.windowPane = element("div", "qe-window");
+    this.selectionLayer = element("div", "qe-layer qe-selection-layer");
+    this.caretLayer = element("div", "qe-layer qe-caret-layer");
+    this.selectionLayer.setAttribute("aria-hidden", "true");
+    this.caretLayer.setAttribute("aria-hidden", "true");
     this.input = document.createElement("textarea");
     this.input.className = "qe-input";
     this.input.setAttribute("aria-label", "Editor");
     this.input.setAttribute("aria-multiline", "true");
     this.input.autocomplete = "off";
     this.input.spellcheck = false;
+    this.input.setAttribute("autocorrect", "off");
+    this.input.setAttribute("autocapitalize", "off");
+    this.input.wrap = "off";
     this.popup = element("div", "qe-popup");
     this.hover = element("div", "qe-hover");
     this.signature = element("div", "qe-signature");
     this.minimap = document.createElement("canvas");
     this.minimap.className = "qe-minimap";
     this.buildFindBar();
-    this.space.append(this.windowPane);
+    this.space.append(this.selectionLayer, this.windowPane, this.caretLayer);
     this.scroller.append(this.space, this.input);
     this.popup.hidden = true;
     this.hover.hidden = true;
@@ -260,31 +355,49 @@ export class EngineView {
     this.colorText = picker.text;
     this.root.append(this.findBar, this.scroller, this.minimap, this.popup, this.hover, this.signature, this.colorPicker);
     parent.append(this.root);
+    this.autoScroll = new AutoScroller(this.scroller, () => this.lineHeight(), (x, y) => this.dragTo(x, y));
     this.listen(this.root, "keydown", (event) => this.onKey(event as KeyboardEvent));
+    this.listen(this.input, "beforeinput", (event) => this.onBeforeInput(event as InputEvent));
     this.listen(this.input, "input", () => this.onInput());
-    this.listen(this.input, "compositionstart", () => {
-      this.composing = true;
-    });
-    this.listen(this.input, "compositionend", (event) => this.onComposition(event as CompositionEvent));
+    this.listen(this.input, "compositionstart", () => this.onCompositionStart());
+    this.listen(this.input, "compositionupdate", () => this.sizeComposition());
+    this.listen(this.input, "compositionend", (event) => this.onCompositionEnd(event as CompositionEvent));
     this.listen(this.input, "paste", (event) => this.onPaste(event as ClipboardEvent));
     this.listen(this.input, "copy", (event) => this.onCopy(event as ClipboardEvent, false));
     this.listen(this.input, "cut", (event) => this.onCopy(event as ClipboardEvent, true));
     this.listen(this.scroller, "scroll", () => {
+      if (this.scroller.scrollTop === this.paintedScroll.top && this.scroller.scrollLeft === this.paintedScroll.left) return;
       this.paint();
       this.report();
       window.clearTimeout(this.semanticTimer);
       this.semanticTimer = window.setTimeout(() => void this.loadSemantic(), 80);
     });
-    this.listen(this.scroller, "mousedown", (event) => this.onMouseDown(event as MouseEvent));
-    this.listen(window, "mousemove", (event) => this.onMouseMove(event as MouseEvent));
-    this.listen(window, "mouseup", () => {
-      this.drag = null;
-      this.rectHold = false;
+    this.listen(this.scroller, "pointerdown", (event) => this.onPointerDown(event as PointerEvent));
+    this.listen(this.scroller, "pointermove", (event) => this.onPointerMove(event as PointerEvent));
+    this.listen(this.scroller, "pointerup", (event) => this.onPointerUp(event as PointerEvent));
+    this.listen(this.scroller, "pointercancel", () => this.endDrag());
+    this.listen(this.scroller, "lostpointercapture", () => {
+      if (this.drag) this.endDrag();
     });
+    this.listen(this.scroller, "pointerleave", () => window.clearTimeout(this.hoverTimer));
+    this.listen(this.scroller, "dragover", (event) => this.onExternalDragOver(event as DragEvent));
+    this.listen(this.scroller, "drop", (event) => this.onExternalDrop(event as DragEvent));
+    this.listen(this.scroller, "dragleave", () => this.hideDropCaret());
     this.listen(this.minimap, "mousedown", (event) => this.onMinimap(event as MouseEvent));
-    this.listen(this.input, "focus", () => this.handlers.onFocus());
+    this.listen(this.input, "focus", () => {
+      this.focused = true;
+      this.root.classList.add("is-focused");
+      this.drawLayers();
+      this.handlers.onFocus();
+    });
+    this.listen(this.input, "blur", () => {
+      this.focused = false;
+      this.root.classList.remove("is-focused");
+      this.history.seal();
+      this.drawLayers();
+    });
+    this.listen(window, "blur", () => this.endDrag());
     this.applyTheme();
-    this.resetHeights();
     this.paint();
     this.report();
     this.scheduleLanguage();
@@ -295,12 +408,13 @@ export class EngineView {
     window.clearTimeout(this.hoverTimer);
     window.clearTimeout(this.completionTimer);
     window.clearTimeout(this.semanticTimer);
+    this.autoScroll.stop();
     for (const [target, type, listener] of this.listeners) target.removeEventListener(type, listener);
     this.root.remove();
   }
 
   focus() {
-    this.input.focus();
+    this.input.focus({ preventScroll: true });
   }
 
   setHandlers(handlers: EngineHandlers) {
@@ -309,14 +423,22 @@ export class EngineView {
 
   setOptions(options: EngineOptions) {
     const retokenize = options.languageId !== this.options.languageId || options.tokenizer !== this.options.tokenizer;
-    const remeasure = options.fontSize !== this.options.fontSize || options.wordWrap !== this.options.wordWrap || options.tabSize !== this.options.tabSize;
+    const remeasure =
+      options.fontSize !== this.options.fontSize ||
+      options.fontFamily !== this.options.fontFamily ||
+      options.wordWrap !== this.options.wordWrap ||
+      options.tabSize !== this.options.tabSize;
+    const restyle = options.theme !== this.options.theme || options.showWhitespace !== this.options.showWhitespace;
     this.options = options;
     this.applyTheme();
     if (retokenize) {
       this.states = [];
+      this.depths = [];
       this.dirty = 1;
     }
     if (remeasure) this.resetHeights();
+    if (retokenize || remeasure || restyle) this.clearRows();
+    this.minimapKey = "";
     this.paint();
     this.scheduleLanguage();
   }
@@ -328,13 +450,17 @@ export class EngineView {
       this.doc = new Document(text);
       this.history = new History();
       this.states = [];
+      this.depths = [];
       this.dirty = 1;
       this.folds = [];
       this.providedFolds = [];
       this.snippet = null;
       this.semantic = [];
+      this.expandStack = [];
+      this.cursorHistory = [];
       this.resetHeights();
-      if (mode !== "preserve") this.selection = selectionOf(0);
+      this.clearRows();
+      this.selection = mode === "preserve" ? clampSelection(this.doc, this.selection) : selectionOf(0);
     }
     if (mode === "restore") this.restoreCursor(head, scrollTop);
     else if (mode === "line") this.revealLine(line);
@@ -345,8 +471,10 @@ export class EngineView {
 
   revealLine(line: number) {
     const info = this.doc.line(line);
+    this.unfoldAt(info.number);
     this.selection = selectionOf(info.from);
-    this.scrollTo(info.number);
+    this.goals = null;
+    this.scrollToLine(info.number, "center");
     this.paint();
     this.focus();
   }
@@ -354,9 +482,11 @@ export class EngineView {
   restoreCursor(head: number, scrollTop: number) {
     const offset = Math.min(Math.max(0, Math.round(head)), this.doc.length);
     this.selection = selectionOf(offset);
+    this.space.style.height = `${this.contentHeight()}px`;
     this.scroller.scrollTop = Math.max(0, scrollTop);
     this.paint();
   }
+
 
   get state() {
     const doc = this.doc;
@@ -379,34 +509,52 @@ export class EngineView {
   }
 
   async perform(action: string) {
+    const head = primaryRange(this.selection).head;
     if (action === "undo") this.undo(false);
-    else if (action === "redo") this.redo();
-    else if (action === "selectAll") this.setSelection(selectAll(this.doc));
+    else if (action === "redo") this.undo(true);
+    else if (action === "selectAll") this.setSelection(selectAll(this.doc), { scroll: false });
     else if (action === "find") this.openFind(false);
     else if (action === "replace") this.openFind(true);
     else if (action === "gotoLine") this.openGoto();
     else if (action === "comment") this.applyLineEdits(toggleCommentText(this.doc, this.selection, this.behavior()));
-    else if (action === "duplicate") this.duplicate();
+    else if (action === "duplicate" || action === "copyLineDown") this.runCommand(copyLines(this.doc, this.selection, 1));
+    else if (action === "copyLineUp") this.runCommand(copyLines(this.doc, this.selection, -1));
+    else if (action === "deleteLine") this.runCommand(deleteLines(this.doc, this.selection));
+    else if (action === "insertLineBelow") this.runCommand(insertLine(this.doc, this.selection, 1));
+    else if (action === "insertLineAbove") this.runCommand(insertLine(this.doc, this.selection, -1));
+    else if (action === "joinLines") this.runCommand(joinLines(this.doc, this.selection));
     else if (action === "moveUp") this.moveLines(-1);
     else if (action === "moveDown") this.moveLines(1);
-    else if (action === "indent") this.shiftIndent(1);
-    else if (action === "outdent") this.shiftIndent(-1);
+    else if (action === "indent") this.shiftIndent(1, true);
+    else if (action === "outdent") this.shiftIndent(-1, true);
     else if (action === "findNext") this.find(1);
     else if (action === "findPrevious") this.find(-1);
     else if (action === "selectNext") this.selectNext();
-    else if (action === "fold") this.foldAt(this.doc.lineAt(primaryRange(this.selection).head).number);
-    else if (action === "unfold") this.unfoldAt(this.doc.lineAt(primaryRange(this.selection).head).number);
+    else if (action === "selectAllOccurrences") this.selectAllOccurrences();
+    else if (action === "selectLine") this.selectLines();
+    else if (action === "addCursorAbove" || action === "addCursorBelow") {
+      const hidden = (line: number) => this.hidden(line);
+      this.setSelection(addCursorVertical(this.doc, this.selection, action === "addCursorAbove" ? -1 : 1, this.options.tabSize, hidden));
+    } else if (action === "expandSelection") this.expandSelection();
+    else if (action === "shrinkSelection") this.shrinkSelection();
+    else if (action === "jumpToBracket") this.jumpToBracket();
+    else if (action === "cursorUndo") this.cursorUndo();
+    else if (action === "scrollLineUp") this.scroller.scrollTop -= this.lineHeight();
+    else if (action === "scrollLineDown") this.scroller.scrollTop += this.lineHeight();
+    else if (action === "fold") this.foldAt(this.doc.lineAt(head).number);
+    else if (action === "unfold") this.unfoldAt(this.doc.lineAt(head).number);
     else if (action === "foldAll") this.foldAll();
     else if (action === "unfoldAll") {
       this.folds = [];
-      this.resetHeights();
+      this.applyFoldHeights();
       this.paint();
     } else if (action === "complete") void this.loadCompletions(true);
     else if (action === "cut") await this.copy(true);
     else if (action === "copy") await this.copy(false);
     else if (action === "paste") await this.paste();
-    this.focus();
+    if (action !== "find" && action !== "replace" && action !== "gotoLine") this.focus();
   }
+
 
   private buildFindBar() {
     const findRow = element("div", "quark-find-row");
@@ -511,154 +659,341 @@ export class EngineView {
     return Math.max(16, Math.round(this.options.fontSize * 1.5));
   }
 
+  private contentHeight(): number {
+    return this.heights.total + this.lineHeight() * 2;
+  }
+
   private resetHeights() {
-    const height = this.lineHeight();
-    this.heights = Array.from({ length: this.doc.lineCount }, () => height);
+    this.heights.reset(this.doc.lineCount, this.lineHeight());
     this.applyFoldHeights();
   }
 
   private applyFoldHeights() {
-    for (const fold of this.folds) {
-      for (let line = fold.start + 1; line <= fold.end && line <= this.heights.length; line += 1) this.heights[line - 1] = 0;
+    const height = this.lineHeight();
+    for (let line = 1; line <= this.heights.length; line += 1) {
+      if (this.hidden(line)) this.heights.set(line, 0);
+      else if (this.heights.get(line) === 0) this.heights.set(line, height);
     }
   }
 
   private hidden(line: number): boolean {
-    return this.folds.some((fold) => line > fold.start && line <= fold.end);
+    for (const fold of this.folds) if (line > fold.start && line <= fold.end) return true;
+    return false;
   }
 
   private tokenizer(): Tokenizer | null {
     return this.options.tokenizer ?? tokenizerFor(this.options.languageId);
   }
 
+  private clearRows() {
+    this.windowPane.replaceChildren();
+    this.rows.clear();
+  }
+
+  private invalidate(line: number) {
+    this.states.splice(line);
+    this.depths.splice(line);
+    this.dirty = Math.min(this.dirty, line);
+  }
+
+  private viewportLines(overscan = 6): { from: number; to: number } {
+    const height = this.scroller.clientHeight || this.lineHeight() * 40;
+    const top = this.scroller.scrollTop;
+    const first = this.heights.lineAtY(top);
+    const last = this.heights.lineAtY(top + height);
+    return { from: Math.max(1, first - overscan), to: Math.min(this.doc.lineCount, last + overscan) };
+  }
+
   private paint() {
     if (this.heights.length !== this.doc.lineCount) this.resetHeights();
-    const height = this.scroller.clientHeight || this.lineHeight() * 20;
-    const range = viewportFromHeights(this.scroller.scrollTop, height, this.heights, 8);
+    this.root.style.setProperty("--qe-line", `${this.lineHeight()}px`);
+    this.root.style.setProperty("--qe-digits", String(Math.max(2, String(this.doc.lineCount).length)));
+    this.space.style.height = `${this.contentHeight()}px`;
+    const { from, to } = this.viewportLines();
     const tokenizer = this.tokenizer();
-    let state = tokenizer ? this.stateBefore(range.from, tokenizer) : {};
-    this.windowPane.replaceChildren();
-    const top = this.offsetOf(range.from);
-    this.windowPane.style.transform = `translateY(${top}px)`;
-    this.space.style.height = `${this.totalHeight()}px`;
-    const text = this.doc.toString();
-    const marks = this.decorations(text);
-    const lines: string[] = [];
-    for (let number = 1; number <= this.doc.lineCount; number += 1) lines.push(this.doc.line(number).text);
-    for (let number = range.from; number <= range.to; number += 1) {
+    const diagnostics = this.diagnosticMarks();
+    const matches = this.searchResults();
+    const head = primaryRange(this.selection).head;
+    this.currentMatch = matches.find((match) => head >= match.from && head <= match.to) ?? null;
+    this.showFindCount(matches);
+    const activeLine = this.doc.lineAt(head).number;
+    const brackets = this.bracketSet();
+    const keep = new Set<number>();
+    for (let number = from; number <= to; number += 1) {
       if (this.hidden(number)) continue;
-      const line = this.doc.line(number);
-      const cssLine = cssLanguage(this.options.languageId) || state.mode === "style" || state.mode === "styleAttr";
-      let spans: TokenSpan[] = [];
-      if (tokenizer) {
-        const colored = tokenizeLine(tokenizer, state, line.text);
-        spans = colored.spans;
-        state = colored.state;
-        this.states[number] = copyTokenState(tokenizer, colored.state);
-      }
-      this.windowPane.append(this.renderRow(line, spans, marks, this.canFold(number, lines), cssLine));
+      keep.add(number);
+      this.renderLine(number, tokenizer, diagnostics, matches, number === activeLine, brackets);
     }
-    this.placeCaret();
+    for (const [number, row] of this.rows) {
+      if (keep.has(number)) continue;
+      row.el.remove();
+      this.rows.delete(number);
+    }
+    this.measure();
+    this.paintedScroll = { top: this.scroller.scrollTop, left: this.scroller.scrollLeft };
     this.placeRuler();
     this.paintMinimap();
-    this.measure();
+    this.drawLayers();
     this.repositionColor();
   }
 
-  private stateBefore(line: number, tokenizer: Tokenizer): TokenState {
-    if (!this.states[0]) this.states[0] = startTokenState(tokenizer);
-    let cursor = 1;
-    while (cursor < line) {
-      if (!this.states[cursor]) {
-        const before = this.states[cursor - 1] ?? startTokenState(tokenizer);
-        this.states[cursor] = tokenizeLine(tokenizer, before, this.doc.line(cursor).text).state;
+  private renderLine(
+    number: number,
+    tokenizer: Tokenizer | null,
+    diagnostics: Diagnostic[],
+    matches: { from: number; to: number }[],
+    active: boolean,
+    brackets: { opens: Set<string>; closes: Set<string> },
+  ) {
+    const line = this.doc.line(number);
+    let spans: TokenSpan[] = [];
+    let before: TokenState = {};
+    let depths = new Map<number, number>();
+    let depthKey = "";
+    if (tokenizer) {
+      before = this.stateBefore(number, tokenizer);
+      const startDepth = this.depths[number - 1] ?? 0;
+      const colored = tokenizeLine(tokenizer, before, line.text);
+      spans = colored.spans;
+      const counted = bracketDepths(line.text, spans, startDepth, brackets);
+      depths = counted.depths;
+      if (this.states.length <= number) {
+        this.states[number] = copyTokenState(tokenizer, colored.state);
+        this.depths[number] = counted.end;
       }
-      cursor += 1;
+      depthKey = `${startDepth}|${stateKey(before)}`;
+    }
+    const cssLine = cssLanguage(this.options.languageId) || before.mode === "style" || before.mode === "styleAttr";
+    const lineDiagnostics = diagnostics.filter((mark) => mark.from <= line.to && mark.to >= line.from);
+    const lineMatches = matchesIn(matches, line.from, line.to);
+    const inlays = this.inlays.filter((hint) => hint.offset >= line.from && hint.offset <= line.to);
+    const semantic = this.semantic.filter((span) => span.from < line.to && span.to > line.from);
+    const folded = this.folds.some((item) => item.start === number);
+    const foldable = folded || this.canFold(number);
+    const current = this.currentMatch && this.currentMatch.from <= line.to && this.currentMatch.to >= line.from ? this.currentMatch : null;
+    const breakpoint = this.options.breakpointLines.includes(number);
+    const blame = active && this.options.blame && line.text.trim() ? this.options.blame : "";
+    const base = line.from;
+    const key = [
+      line.text,
+      depthKey,
+      cssLine ? 1 : 0,
+      lineDiagnostics.map((mark) => `${mark.from - base}:${mark.to - base}:${mark.severity}:${mark.message}`).join(","),
+      lineMatches.map((match) => `${match.from - base}:${match.to - base}`).join(","),
+      current ? `${current.from - base}:${current.to - base}` : "",
+      inlays.map((hint) => `${hint.offset - base}:${hint.text}`).join(","),
+      semantic.map((span) => `${span.from - base}:${span.to - base}:${span.type}`).join(","),
+      folded ? 2 : foldable ? 1 : 0,
+      breakpoint ? 1 : 0,
+      blame,
+      this.options.showWhitespace ? 1 : 0,
+    ].join("\u0001");
+    const top = `${this.heights.offsetOf(number)}px`;
+    const existing = this.rows.get(number);
+    if (existing && existing.key === key) {
+      if (existing.el.style.top !== top) existing.el.style.top = top;
+      existing.el.classList.toggle("qe-active", active);
+      existing.el.classList.toggle("qe-debug", this.options.stoppedLine === number);
+      return;
+    }
+    const row = this.renderRow(line, spans, lineDiagnostics, lineMatches, current, inlays, semantic, depths, {
+      folded,
+      foldable,
+      breakpoint,
+      blame,
+      cssLine,
+    });
+    row.el.style.top = top;
+    row.el.classList.toggle("qe-active", active);
+    row.el.classList.toggle("qe-debug", this.options.stoppedLine === number);
+    if (existing) existing.el.replaceWith(row.el);
+    else this.windowPane.append(row.el);
+    this.rows.set(number, { ...row, key });
+  }
+
+  private stateBefore(line: number, tokenizer: Tokenizer): TokenState {
+    if (!this.states[0]) {
+      this.states[0] = startTokenState(tokenizer);
+      this.depths[0] = 0;
+    }
+    const brackets = this.bracketSet();
+    for (let cursor = this.states.length; cursor < line; cursor += 1) {
+      const before = this.states[cursor - 1] ?? startTokenState(tokenizer);
+      const text = this.doc.line(cursor).text;
+      const colored = tokenizeLine(tokenizer, before, text);
+      this.states[cursor] = copyTokenState(tokenizer, colored.state);
+      this.depths[cursor] = bracketDepths(text, colored.spans, this.depths[cursor - 1] ?? 0, brackets).end;
     }
     return this.states[line - 1] ?? startTokenState(tokenizer);
   }
 
-  private decorations(text: string): Diagnostic[] {
-    const reported = diagnosticsFromReport(this.doc, this.options.diagnostics);
-    const syntax = this.options.languageId === "json" ? jsonDiagnostics(text) : [];
-    const marks = mergeDiagnostics(reported, [...syntax, ...this.localDiagnostics]);
-    const query = this.query.search ? searchMatches(text, this.query) : [];
-    const head = primaryRange(this.selection).head;
-    this.currentMatch = query.find((match) => head >= match.from && head <= match.to) ?? null;
-    this.showFindCount(query);
-    const skip = this.prepareBrackets();
-    const bracket = matchBracket(text, head, skip);
-    const decorated: Diagnostic[] = marks.map((mark) => ({ ...mark, message: mark.message }));
-    for (const match of query) decorated.push({ from: match.from, to: match.to, message: "", severity: "info" });
-    if (bracket) {
-      decorated.push({ from: bracket.from, to: bracket.from + 1, message: "", severity: "hint" });
-      decorated.push({ from: bracket.to, to: bracket.to + 1, message: "", severity: "hint" });
+  private bracketSet(): { opens: Set<string>; closes: Set<string> } {
+    const opens = new Set<string>();
+    const closes = new Set<string>();
+    for (const [open, close] of this.behavior().brackets ?? [
+      ["(", ")"],
+      ["[", "]"],
+      ["{", "}"],
+    ]) {
+      if ("([{".includes(open) && ")]}".includes(close)) {
+        opens.add(open);
+        closes.add(close);
+      }
     }
-    return decorated;
+    return { opens, closes };
   }
 
-  private renderRow(line: { number: number; from: number; to: number; text: string }, spans: TokenSpan[], marks: Diagnostic[], nested: boolean, cssLine = false): HTMLElement {
+  private diagnosticMarks(): Diagnostic[] {
+    const version = this.doc.version;
+    if (!this.reportCache || this.reportCache.version !== version || this.reportCache.source !== this.options.diagnostics) {
+      this.reportCache = { version, source: this.options.diagnostics, marks: diagnosticsFromReport(this.doc, this.options.diagnostics) };
+    }
+    if (this.options.languageId !== "json") return mergeDiagnostics(this.reportCache.marks, this.localDiagnostics);
+    if (!this.syntaxCache || this.syntaxCache.version !== version) {
+      this.syntaxCache = { version, marks: jsonDiagnostics(this.doc.toString()) };
+    }
+    return mergeDiagnostics(this.reportCache.marks, [...this.syntaxCache.marks, ...this.localDiagnostics]);
+  }
+
+  private searchResults(): { from: number; to: number }[] {
+    if (!this.query.search || this.findBar.hidden) return [];
+    const key = `${this.doc.version}\u0001${JSON.stringify(this.query)}`;
+    if (this.searchCache?.key === key) return this.searchCache.matches;
+    const matches = queryError(this.query) ? [] : searchMatches(this.doc.toString(), this.query);
+    this.searchCache = { key, matches };
+    return matches;
+  }
+
+  private matchingBracket(): { from: number; to: number } | null {
+    const range = primaryRange(this.selection);
+    if (range.anchor !== range.head) return null;
+    const head = range.head;
+    const version = this.doc.version;
+    if (this.bracketCache && this.bracketCache.version === version && this.bracketCache.head === head) return this.bracketCache.result;
+    const result = this.findMatchingBracket(head);
+    this.bracketCache = { version, head, result };
+    return result;
+  }
+
+  private findMatchingBracket(head: number): { from: number; to: number } | null {
+    const isBracket = (code: number) => code === 40 || code === 41 || code === 91 || code === 93 || code === 123 || code === 125;
+    if (!isBracket(this.doc.charCodeAt(head)) && !isBracket(this.doc.charCodeAt(head - 1))) return null;
+    const line = this.doc.lineAt(head).number;
+    const first = this.doc.line(Math.max(1, line - 3000));
+    const last = this.doc.line(Math.min(this.doc.lineCount, line + 3000));
+    const text = this.doc.slice(first.from, last.to);
+    const tokenizer = this.tokenizer();
+    const skipped = new Map<number, Uint8Array>();
+    const skip = (index: number) => {
+      if (!tokenizer) return false;
+      const offset = first.from + index;
+      const info = this.doc.lineAt(offset);
+      let mask = skipped.get(info.number);
+      if (!mask) {
+        mask = new Uint8Array(info.text.length);
+        const colored = tokenizeLine(tokenizer, this.stateBefore(info.number, tokenizer), info.text);
+        for (const span of colored.spans) {
+          if (span.type === "string" || span.type === "comment") mask.fill(1, span.from, span.to);
+        }
+        skipped.set(info.number, mask);
+      }
+      return mask[offset - info.from] === 1;
+    };
+    const found = matchBracket(text, head - first.from, skip);
+    return found ? { from: found.from + first.from, to: found.to + first.from } : null;
+  }
+
+  private renderRow(
+    line: { number: number; from: number; to: number; text: string },
+    spans: TokenSpan[],
+    marks: Diagnostic[],
+    matches: { from: number; to: number }[],
+    current: { from: number; to: number } | null,
+    inlays: { offset: number; text: string }[],
+    semantic: { from: number; to: number; type: string }[],
+    depths: Map<number, number>,
+    flags: { folded: boolean; foldable: boolean; breakpoint: boolean; blame: string; cssLine: boolean },
+  ): { el: HTMLElement; code: HTMLElement } {
     const row = element("div", "qe-row");
     row.dataset.line = String(line.number);
-    if (line.number === this.doc.lineAt(primaryRange(this.selection).head).number) row.classList.add("qe-active");
-    if (this.options.stoppedLine === line.number) row.classList.add("qe-debug");
     const gutter = element("div", "qe-gutter");
-    const folded = this.folds.some((item) => item.start === line.number);
-    const fold = document.createElement("button");
-    fold.type = "button";
-    fold.className = folded || nested ? "qe-fold" : "qe-fold is-empty";
-    fold.textContent = folded ? "▸" : nested ? "▾" : "";
+    const fold = document.createElement("span");
+    fold.className = flags.foldable ? "qe-fold" : "qe-fold is-empty";
+    fold.textContent = flags.folded ? "▸" : flags.foldable ? "▾" : "";
     fold.dataset.fold = String(line.number);
-    const point = document.createElement("button");
-    point.type = "button";
-    point.className = "qe-bp";
+    if (flags.foldable) fold.title = flags.folded ? "Unfold" : "Fold";
+    const point = document.createElement("span");
+    point.className = flags.breakpoint ? "qe-bp is-set" : "qe-bp";
     point.dataset.breakpoint = String(line.number);
-    if (this.options.breakpointLines.includes(line.number)) point.classList.add("is-set");
     const number = element("span", "qe-ln");
     number.textContent = String(line.number);
     gutter.append(fold, point, number);
     const code = element("div", "qe-code");
     const guides = guideCount(line.text, this.options.tabSize);
-    for (let index = 0; index < guides; index += 1) code.append(element("span", "qe-guide"));
-    this.fillCode(code, line, spans, marks, cssLine);
-    this.placeLineCarets(code, line);
-    if (this.options.blame && row.classList.contains("qe-active") && line.text.trim()) {
+    for (let index = 0; index < guides; index += 1) {
+      const guide = element("span", "qe-guide");
+      guide.style.left = `${index * this.options.tabSize}ch`;
+      code.append(guide);
+    }
+    this.fillCode(code, line, spans, marks, matches, current, inlays, semantic, depths, flags.cssLine);
+    if (flags.folded) {
+      const more = element("span", "qe-folded");
+      more.textContent = "⋯";
+      more.dataset.unfold = String(line.number);
+      code.append(more);
+    }
+    if (flags.blame) {
       const blame = element("span", "qe-blame");
-      blame.textContent = this.options.blame;
+      blame.textContent = flags.blame;
       code.append(blame);
     }
     row.append(gutter, code);
-    return row;
+    return { el: row, code };
   }
 
-  private fillCode(code: HTMLElement, line: { from: number; to: number; text: string }, spans: TokenSpan[], marks: Diagnostic[], cssLine = false) {
-    const heads = this.selection.ranges.map((range) => range.head).filter((head) => head >= line.from && head <= line.to);
-    const inlays = this.inlays.filter((hint) => hint.offset >= line.from && hint.offset <= line.to);
-    const cuts = new Set<number>([0, line.text.length]);
+  private fillCode(
+    code: HTMLElement,
+    line: { from: number; to: number; text: string },
+    spans: TokenSpan[],
+    marks: Diagnostic[],
+    matches: { from: number; to: number }[],
+    current: { from: number; to: number } | null,
+    inlays: { offset: number; text: string }[],
+    semantic: { from: number; to: number; type: string }[],
+    depths: Map<number, number>,
+    cssLine: boolean,
+  ) {
+    const length = line.text.length;
+    const cuts = new Set<number>([0, length]);
+    const cut = (offset: number) => cuts.add(clampLine(offset, length));
     for (const span of spans) {
-      cuts.add(clampLine(span.from, line.text.length));
-      cuts.add(clampLine(span.to, line.text.length));
-    }
-    for (const range of this.selection.ranges) {
-      cuts.add(clampLine(rangeEdges(range).from - line.from, line.text.length));
-      cuts.add(clampLine(rangeEdges(range).to - line.from, line.text.length));
+      cut(span.from);
+      cut(span.to);
     }
     for (const mark of marks) {
-      cuts.add(clampLine(mark.from - line.from, line.text.length));
-      cuts.add(clampLine(mark.to - line.from, line.text.length));
+      cut(mark.from - line.from);
+      cut(mark.to - line.from);
     }
-    for (const head of heads) cuts.add(head - line.from);
-    for (const hint of inlays) cuts.add(hint.offset - line.from);
-    for (const span of this.semantic) {
-      cuts.add(clampLine(span.from - line.from, line.text.length));
-      cuts.add(clampLine(span.to - line.from, line.text.length));
+    for (const match of matches) {
+      cut(match.from - line.from);
+      cut(match.to - line.from);
+    }
+    for (const hint of inlays) cut(hint.offset - line.from);
+    for (const span of semantic) {
+      cut(span.from - line.from);
+      cut(span.to - line.from);
+    }
+    for (const index of depths.keys()) {
+      cut(index);
+      cut(index + 1);
     }
     const colors = colorMarks(line.text, spans, cssLine);
-    for (const color of colors) cuts.add(clampLine(color.from, line.text.length));
-    const points = [...cuts].filter((point) => point >= 0 && point <= line.text.length).sort((left, right) => left - right);
+    for (const color of colors) cut(color.from);
+    const points = [...cuts].sort((left, right) => left - right);
     for (let index = 0; index < points.length; index += 1) {
       const at = points[index] ?? 0;
-      for (const hint of inlays.filter((item) => item.offset - line.from === at)) {
+      for (const hint of inlays) {
+        if (hint.offset - line.from !== at) continue;
         const node = element("span", "qe-inlay");
         node.textContent = hint.text;
         code.append(node);
@@ -668,126 +1003,71 @@ export class EngineView {
       const absoluteFrom = line.from + at;
       const absoluteTo = line.from + next;
       const classes = ["qe-token"];
-      const semantic = this.semantic.find((span) => span.from <= absoluteFrom && span.to >= absoluteTo);
-      const type = semantic?.type ?? spans.find((span) => span.from <= at && span.to > at)?.type;
+      const semanticSpan = semantic.find((span) => span.from <= absoluteFrom && span.to >= absoluteTo);
+      const type = semanticSpan?.type ?? spans.find((span) => span.from <= at && span.to > at)?.type;
       if (type) classes.push(`qe-${type}`);
-      if (this.selection.ranges.some((range) => overlap(rangeEdges(range).from, rangeEdges(range).to, absoluteFrom, absoluteTo))) {
-        classes.push("qe-selected");
-      }
       const diagnostic = marks.find((mark) => mark.message && overlap(mark.from, mark.to, absoluteFrom, absoluteTo));
-      if (diagnostic) classes.push(diagnostic.severity === "warning" ? "qe-warning" : "qe-error");
-      const current = this.currentMatch && overlap(this.currentMatch.from, this.currentMatch.to, absoluteFrom, absoluteTo);
-      if (current) classes.push("qe-search-current");
-      else if (marks.some((mark) => !mark.message && mark.severity === "info" && overlap(mark.from, mark.to, absoluteFrom, absoluteTo))) {
-        classes.push("qe-search");
-      }
-      const paired = marks.some((mark) => mark.severity === "hint" && overlap(mark.from, mark.to, absoluteFrom, absoluteTo));
-      if (paired) classes.push("qe-bracket");
-      else if (next === at + 1 && this.bracketDepth.has(absoluteFrom)) classes.push(`qe-depth-${this.bracketDepth.get(absoluteFrom)}`);
+      if (diagnostic) classes.push(diagnostic.severity === "warning" ? "qe-warning" : diagnostic.severity === "info" || diagnostic.severity === "hint" ? "qe-info" : "qe-error");
+      if (current && overlap(current.from, current.to, absoluteFrom, absoluteTo)) classes.push("qe-search-current");
+      else if (matches.some((match) => overlap(match.from, match.to, absoluteFrom, absoluteTo))) classes.push("qe-search");
+      const depth = next === at + 1 ? depths.get(at) : undefined;
+      if (depth !== undefined) classes.push(`qe-depth-${depth}`);
       const node = element("span", classes.join(" "));
+      node.dataset.from = String(at);
+      node.dataset.to = String(next);
       const color = colors.find((item) => item.from === at);
-      if (color) node.append(this.colorSwatch(line.from, color));
+      if (color) node.append(this.colorSwatch(color));
       node.append(document.createTextNode(displayText(line.text.slice(at, next), this.options.showWhitespace)));
       if (diagnostic?.message) node.title = diagnosticTitle(diagnostic);
       code.append(node);
     }
   }
 
-  private placeLineCarets(code: HTMLElement, line: { from: number; to: number; text: string }) {
-    const primary = primaryRange(this.selection).head;
-    for (const range of this.selection.ranges) {
-      const head = range.head;
-      if (head < line.from || head > line.to) continue;
-      const caret = element("span", head === primary ? "qe-caret is-primary" : "qe-caret");
-      const raw = line.text.slice(0, head - line.from);
-      const visual = this.options.showWhitespace ? displayText(raw, true) : expandTabs(raw, this.options.tabSize);
-      caret.style.left = `${measureWidth(visual, this.font())}px`;
-      code.append(caret);
+  private measure() {
+    const sample = this.rows.values().next().value as RowRecord | undefined;
+    const leftKey = `${Math.max(2, String(this.doc.lineCount).length)}|${this.options.fontSize}|${this.options.fontFamily}`;
+    if (sample && (this.codeLeft === 0 || this.codeLeftKey !== leftKey)) {
+      this.codeLeft = sample.code.offsetLeft;
+      this.codeLeftKey = leftKey;
     }
-  }
-
-  private onFindKey(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      this.closeFind();
-      return;
-    }
-    if (event.key === "Enter" && event.target === this.findInput) {
-      event.preventDefault();
-      this.find(event.shiftKey ? -1 : 1);
-      return;
-    }
-    if (event.key === "Enter" && event.target === this.replaceInput) {
-      event.preventDefault();
-      this.replace(false);
-      return;
-    }
-    if (event.key === "F3") {
-      event.preventDefault();
-      this.find(event.shiftKey ? -1 : 1);
-    }
-  }
-
-  private placeCaret() {
-    const caret = this.root.querySelector(".qe-caret.is-primary");
-    const head = primaryRange(this.selection).head;
-    const edges = rangeEdges(primaryRange(this.selection));
-    const line = this.doc.lineAt(head);
-    const single = edges.from >= line.from && edges.to <= line.to;
-    if (!this.composing) {
-      this.syncingInput = true;
-      if (single) {
-        this.input.value = line.text;
-        this.input.selectionStart = edges.from - line.from;
-        this.input.selectionEnd = edges.to - line.from;
-        this.inputLine = { from: line.from, text: line.text };
-      } else {
-        this.input.value = "";
-        this.inputLine = null;
+    if (!this.options.wordWrap) return;
+    let changed = false;
+    for (const [number, row] of this.rows) {
+      const measured = Math.max(this.lineHeight(), row.el.offsetHeight);
+      if (Math.abs(this.heights.get(number) - measured) > 0.5) {
+        this.heights.set(number, measured);
+        changed = true;
       }
-      queueMicrotask(() => {
-        this.syncingInput = false;
-      });
     }
-    if (!(caret instanceof HTMLElement)) return;
-    const caretRect = caret.getBoundingClientRect();
-    const host = this.scroller.getBoundingClientRect();
-    this.input.style.left = `${caretRect.left - host.left + this.scroller.scrollLeft}px`;
-    this.input.style.top = `${caretRect.top - host.top + this.scroller.scrollTop}px`;
+    if (!changed) return;
+    for (const [number, row] of this.rows) row.el.style.top = `${this.heights.offsetOf(number)}px`;
+    this.space.style.height = `${this.contentHeight()}px`;
   }
 
   private placeRuler() {
-    let ruler = this.scroller.querySelector(".qe-ruler");
+    let ruler = this.space.querySelector(".qe-ruler");
     if (!this.options.showRuler) {
       ruler?.remove();
       return;
     }
     const node = ruler instanceof HTMLElement ? ruler : element("div", "qe-ruler");
-    if (!node.isConnected) this.scroller.append(node);
-    node.style.left = `${gutterWidth() + this.charWidth() * this.options.rulerColumn}px`;
+    if (!node.isConnected) this.space.append(node);
+    node.style.left = `${this.codeLeftEdge() + this.charWidth() * this.options.rulerColumn}px`;
   }
 
-  private measure() {
-    if (this.measuring) return;
-    let changed = false;
-    for (const row of this.windowPane.querySelectorAll<HTMLElement>(".qe-row")) {
-      const number = Number(row.dataset.line);
-      const measured = Math.max(this.lineHeight(), row.offsetHeight);
-      if (Math.abs((this.heights[number - 1] ?? 0) - measured) > 1) {
-        this.heights[number - 1] = measured;
-        changed = true;
-      }
-    }
-    if (!changed) return;
-    this.measuring = true;
-    this.space.style.height = `${this.totalHeight()}px`;
-    this.measuring = false;
+  private codeLeftEdge(): number {
+    if (this.codeLeft > 0) return this.codeLeft;
+    const digits = Math.max(2, String(this.doc.lineCount).length);
+    return 64 + 18 + Math.max(0, digits - 2.5) * this.charWidth();
   }
 
   private paintMinimap() {
     if (!this.options.minimap) return;
     const width = 64;
     const height = Math.max(this.root.clientHeight, 1);
+    const key = `${this.doc.version}|${height}|${this.options.theme.editorForeground}|${this.folds.length}`;
+    if (key === this.minimapKey) return;
+    this.minimapKey = key;
     const ratio = window.devicePixelRatio || 1;
     this.minimap.width = width * ratio;
     this.minimap.height = height * ratio;
@@ -800,22 +1080,291 @@ export class EngineView {
     const lines = Math.max(this.doc.lineCount, 1);
     const row = height / lines;
     context.fillStyle = this.options.theme.editorForeground;
+    context.globalAlpha = 0.45;
     const step = Math.max(1, Math.floor(lines / height));
     for (let number = 1; number <= lines; number += step) {
-      const length = Math.min(this.doc.line(number).text.length, 120);
-      context.globalAlpha = 0.45;
-      context.fillRect(2, (number - 1) * row, Math.max(2, (length / 120) * (width - 4)), Math.max(row * step - 0.5, 1));
+      const text = this.doc.line(number).text;
+      const indent = /^[ \t]*/.exec(text)?.[0].length ?? 0;
+      const length = Math.min(text.length, 120);
+      if (length === indent) continue;
+      const start = (Math.min(indent, 120) / 120) * (width - 4);
+      context.fillRect(2 + start, (number - 1) * row, Math.max(2, ((length - indent) / 120) * (width - 4)), Math.max(row * step - 0.5, 1));
     }
   }
 
-  private totalHeight(): number {
-    return this.heights.reduce((sum, value) => sum + value, 0);
+  private drawLayers() {
+    const lineHeight = this.lineHeight();
+    const selectionNodes: HTMLElement[] = [];
+    const caretNodes: HTMLElement[] = [];
+    const visible = this.visibleOffsets();
+    const activeLines = new Set<number>();
+    for (const range of this.selection.ranges) {
+      if (range.anchor === range.head) activeLines.add(this.doc.lineAt(range.head).number);
+    }
+    for (const number of activeLines) {
+      if (!this.rows.has(number)) continue;
+      selectionNodes.push(this.lineBand("qe-line-active", number));
+    }
+    if (this.options.stoppedLine && this.rows.has(this.options.stoppedLine)) {
+      selectionNodes.push(this.lineBand("qe-line-debug", this.options.stoppedLine));
+    }
+    for (const match of this.selectionMatches(visible)) {
+      for (const box of this.rangeBoxes(match.from, match.to)) selectionNodes.push(this.box("qe-sel-match", box));
+    }
+    const bracket = this.matchingBracket();
+    if (bracket) {
+      for (const at of [bracket.from, bracket.to]) {
+        for (const box of this.rangeBoxes(at, at + 1)) selectionNodes.push(this.box("qe-bracket-box", box));
+      }
+    }
+    for (const range of this.selection.ranges) {
+      const edges = rangeEdges(range);
+      if (edges.from === edges.to || edges.to < visible.from || edges.from > visible.to) continue;
+      for (const box of this.rangeBoxes(Math.max(edges.from, visible.from), Math.min(edges.to, visible.to), edges.to > visible.to)) {
+        selectionNodes.push(this.box("qe-sel", box));
+      }
+    }
+    const primary = primaryRange(this.selection).head;
+    for (const range of this.selection.ranges) {
+      if (range.head < visible.from || range.head > visible.to) continue;
+      const coords = this.coordsAt(range.head);
+      if (!coords) continue;
+      if (!this.options.wordWrap && coords.left < this.scroller.scrollLeft + this.codeLeftEdge() - 1) continue;
+      const caret = element("div", range.head === primary ? "qe-caret is-primary" : "qe-caret");
+      caret.style.left = `${coords.left}px`;
+      caret.style.top = `${coords.top}px`;
+      caret.style.height = `${lineHeight}px`;
+      caretNodes.push(caret);
+    }
+    if (this.dropCaret && this.drag?.kind === "move" && this.drag.drop !== null) caretNodes.push(this.dropCaret);
+    this.selectionLayer.replaceChildren(...selectionNodes);
+    this.caretLayer.replaceChildren(...caretNodes);
+    this.placeInput();
   }
 
-  private offsetOf(line: number): number {
-    let offset = 0;
-    for (let index = 0; index < line - 1 && index < this.heights.length; index += 1) offset += this.heights[index] ?? 0;
-    return offset;
+  private lineBand(className: string, line: number): HTMLElement {
+    const band = element("div", className);
+    band.style.top = `${this.heights.offsetOf(line)}px`;
+    band.style.height = `${this.heights.get(line)}px`;
+    return band;
+  }
+
+  private box(className: string, box: { left: number; top: number; width: number; height: number }): HTMLElement {
+    const node = element("div", className);
+    node.style.left = `${box.left}px`;
+    node.style.top = `${box.top}px`;
+    node.style.width = `${Math.max(0, box.width)}px`;
+    node.style.height = `${box.height}px`;
+    return node;
+  }
+
+  private selectionMatches(visible: { from: number; to: number }): { from: number; to: number }[] {
+    if (this.selection.ranges.length !== 1) return [];
+    const range = primaryRange(this.selection);
+    const edges = rangeEdges(range);
+    if (edges.from === edges.to || edges.to - edges.from > 200) return [];
+    const needle = this.doc.slice(edges.from, edges.to);
+    if (!/^[\p{L}\p{N}_$]+$/u.test(needle)) return [];
+    const word = wordRangeAt(this.doc, edges.from);
+    if (word.from !== edges.from || word.to !== edges.to) return [];
+    const text = this.doc.slice(visible.from, visible.to);
+    const found: { from: number; to: number }[] = [];
+    const isWord = (char: string | undefined) => char !== undefined && /[\p{L}\p{N}_$]/u.test(char);
+    for (let index = text.indexOf(needle); index >= 0 && found.length < 500; index = text.indexOf(needle, index + needle.length)) {
+      const from = visible.from + index;
+      if (from === edges.from) continue;
+      if (isWord(text[index - 1]) || isWord(text[index + needle.length])) continue;
+      found.push({ from, to: from + needle.length });
+    }
+    return found;
+  }
+
+  private rangeBoxes(from: number, to: number, continues = false): { left: number; top: number; width: number; height: number }[] {
+    const boxes: { left: number; top: number; width: number; height: number }[] = [];
+    const lineHeight = this.lineHeight();
+    const space = this.space.getBoundingClientRect();
+    const spaceWidth = this.charWidth();
+    const first = this.doc.lineAt(from).number;
+    const last = this.doc.lineAt(to).number;
+    for (let number = first; number <= last; number += 1) {
+      const row = this.rows.get(number);
+      if (!row || this.hidden(number)) continue;
+      const line = this.doc.line(number);
+      const start = Math.max(from, line.from) - line.from;
+      const end = Math.min(to, line.to) - line.from;
+      const pastEnd = to > line.to || (continues && number === last);
+      const rowTop = this.heights.offsetOf(number);
+      const rowRect = row.el.getBoundingClientRect();
+      const codeRect = row.code.getBoundingClientRect();
+      if (start < end) {
+        const startPoint = domPoint(row.code, start, 1);
+        const endPoint = domPoint(row.code, end, -1);
+        if (!startPoint || !endPoint) continue;
+        const rects = clientRectsBetween(startPoint, endPoint);
+        const visual = [...visualLines(rects, rowRect.top, lineHeight).entries()].sort((left, right) => left[0] - right[0]);
+        visual.forEach(([index, span], position) => {
+          const lastVisual = position === visual.length - 1;
+          let right = span.right;
+          if (!lastVisual) right = Math.max(right, codeRect.right);
+          else if (pastEnd) right += spaceWidth;
+          boxes.push({ left: span.left - space.left, top: rowTop + index * lineHeight, width: right - span.left, height: lineHeight });
+        });
+      } else if (pastEnd) {
+        const coords = this.coordsAt(line.from + end);
+        if (coords) boxes.push({ left: coords.left, top: coords.top, width: spaceWidth, height: lineHeight });
+      }
+    }
+    return boxes;
+  }
+
+  private coordsAt(offset: number): { left: number; top: number } | null {
+    const line = this.doc.lineAt(offset);
+    const local = offset - line.from;
+    const row = this.rows.get(line.number);
+    const lineHeight = this.lineHeight();
+    if (!row) {
+      if (this.hidden(line.number)) return null;
+      const width = measureWidth(expandTabs(line.text.slice(0, local), this.options.tabSize), this.font());
+      return { left: this.codeLeftEdge() + width, top: this.heights.offsetOf(line.number) };
+    }
+    const space = this.space.getBoundingClientRect();
+    const rowTop = this.heights.offsetOf(line.number);
+    const point = domPoint(row.code, local, 1);
+    if (!point) {
+      const codeRect = row.code.getBoundingClientRect();
+      return { left: codeRect.left - space.left, top: rowTop };
+    }
+    const rect = caretRect(point);
+    if (!rect) return { left: row.code.getBoundingClientRect().left - space.left, top: rowTop };
+    const rowRect = row.el.getBoundingClientRect();
+    const index = Math.max(0, Math.floor(((rect.top + rect.bottom) / 2 - rowRect.top) / lineHeight));
+    return { left: rect.left - space.left, top: rowTop + index * lineHeight };
+  }
+
+  private posAtCoords(clientX: number, clientY: number): { offset: number; line: number; column: number } {
+    const scroller = this.scroller.getBoundingClientRect();
+    const x = Math.min(Math.max(clientX, scroller.left + 1), scroller.left + Math.max(2, this.scroller.clientWidth) - 1);
+    const y = Math.min(Math.max(clientY, scroller.top + 1), scroller.top + Math.max(2, this.scroller.clientHeight) - 1);
+    const space = this.space.getBoundingClientRect();
+    const contentY = y - space.top;
+    if (contentY >= this.heights.total) {
+      const last = this.doc.line(this.doc.lineCount);
+      return this.position(this.doc.length, last.number);
+    }
+    const number = this.heights.lineAtY(Math.max(0, contentY));
+    const line = this.doc.line(number);
+    const row = this.rows.get(number);
+    if (!row) {
+      const local = offsetFromX(line.text, x - space.left - this.codeLeftEdge(), this.font(), this.options.tabSize);
+      return this.position(line.from + local, number);
+    }
+    const codeRect = row.code.getBoundingClientRect();
+    if (x < codeRect.left) return this.position(line.from, number);
+    const rowRect = row.el.getBoundingClientRect();
+    const lineHeight = this.lineHeight();
+    const visualCount = Math.max(1, Math.round(rowRect.height / lineHeight));
+    const visual = Math.min(visualCount - 1, Math.max(0, Math.floor((y - rowRect.top) / lineHeight)));
+    const middle = rowRect.top + visual * lineHeight + lineHeight / 2;
+    const hit = caretFromPoint(x, middle);
+    if (hit && row.code.contains(hit.node)) {
+      const local = localFromDom(row.code, hit.node, hit.offset);
+      if (local !== null) return this.position(line.from + Math.min(local, line.text.length), number);
+    }
+    if (!this.options.wordWrap) {
+      const local = offsetFromX(line.text, x - codeRect.left, this.font(), this.options.tabSize);
+      return this.position(line.from + local, number);
+    }
+    return this.position(x > codeRect.left + codeRect.width / 2 ? line.to : line.from, number);
+  }
+
+  private position(offset: number, number: number): { offset: number; line: number; column: number } {
+    const line = this.doc.line(number);
+    return { offset, line: number, column: columnOf(line.text, offset - line.from, this.options.tabSize) };
+  }
+
+  private placeInput() {
+    const head = primaryRange(this.selection).head;
+    const coords = this.coordsAt(head);
+    if (!coords) return;
+    this.input.style.left = `${coords.left}px`;
+    this.input.style.top = `${coords.top}px`;
+    this.input.style.height = `${this.lineHeight()}px`;
+  }
+
+  private visibleOffsets(): { from: number; to: number } {
+    const range = this.viewportLines(6);
+    return { from: this.doc.line(range.from).from, to: this.doc.line(range.to).to };
+  }
+
+  private revealHead() {
+    const head = primaryRange(this.selection).head;
+    const line = this.doc.lineAt(head).number;
+    const lineHeight = this.lineHeight();
+    const coords = this.coordsAt(head);
+    const top = coords?.top ?? this.heights.offsetOf(line);
+    const bottom = top + lineHeight;
+    const height = this.scroller.clientHeight;
+    const margin = Math.min(lineHeight * 3, Math.max(0, (height - lineHeight) / 2 - 1));
+    let scrollTop = this.scroller.scrollTop;
+    if (top - margin < scrollTop) scrollTop = Math.max(0, top - margin);
+    else if (bottom + margin > scrollTop + height) scrollTop = bottom + margin - height;
+    let scrollLeft = this.scroller.scrollLeft;
+    if (coords && !this.options.wordWrap) {
+      const gutter = this.codeLeftEdge();
+      const padding = this.charWidth() * 2;
+      const width = this.scroller.clientWidth;
+      if (coords.left - padding < scrollLeft + gutter) scrollLeft = Math.max(0, coords.left - gutter - padding);
+      else if (coords.left + padding > scrollLeft + width) scrollLeft = coords.left + padding - width;
+    }
+    if (scrollTop === this.scroller.scrollTop && scrollLeft === this.scroller.scrollLeft) return;
+    this.scroller.scrollTop = scrollTop;
+    this.scroller.scrollLeft = scrollLeft;
+    this.paint();
+  }
+
+  private scrollToLine(line: number, where: "top" | "center" = "top") {
+    this.space.style.height = `${this.contentHeight()}px`;
+    const top = this.heights.offsetOf(line);
+    const offset = where === "center" ? Math.max(0, top - (this.scroller.clientHeight - this.lineHeight()) / 2) : top;
+    this.scroller.scrollTop = offset;
+  }
+
+  private report() {
+    const head = primaryRange(this.selection).head;
+    const line = this.doc.lineAt(head);
+    const first = this.heights.lineAtY(this.scroller.scrollTop);
+    this.handlers.onCursor(head, this.scroller.scrollTop, line.number, head - line.from + 1, first);
+  }
+
+  private font(): string {
+    return `${this.options.fontSize}px ${this.options.fontFamily}`;
+  }
+
+  private charWidth(): number {
+    return measureWidth("0", this.font());
+  }
+
+  private onFindKey(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      this.closeFind();
+      return;
+    }
+    if (event.key === "Enter" && event.target === this.findInput) {
+      event.preventDefault();
+      if (event.altKey) this.selectMatches();
+      else this.find(event.shiftKey ? -1 : 1);
+      return;
+    }
+    if (event.key === "Enter" && event.target === this.replaceInput) {
+      event.preventDefault();
+      this.replace(event.ctrlKey || event.metaKey);
+      return;
+    }
+    if (event.key === "F3") {
+      event.preventDefault();
+      this.find(event.shiftKey ? -1 : 1);
+    }
   }
 
   private onKey(event: KeyboardEvent) {
@@ -840,19 +1389,25 @@ export class EngineView {
       return;
     }
     if (inField && event.key !== "F3") return;
-    if (this.composing || event.isComposing) return;
-    if (this.completions.length > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Escape" || event.key === "Enter" || event.key === "Tab")) {
+    if (this.composing || event.isComposing || event.keyCode === 229) return;
+    if (this.drag?.kind === "move" && event.key === "Escape") {
+      event.preventDefault();
+      this.endDrag();
+      return;
+    }
+    if (this.completions.length > 0 && ["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Escape", "Enter", "Tab"].includes(event.key) && !event.ctrlKey && !event.altKey) {
       event.preventDefault();
       if (event.key === "Escape") this.closeCompletions();
       else if (event.key === "ArrowDown" || event.key === "ArrowUp") this.moveCompletion(event.key === "ArrowDown" ? 1 : -1);
+      else if (event.key === "PageDown" || event.key === "PageUp") this.moveCompletion(event.key === "PageDown" ? 8 : -8);
       else this.accept(this.completions[this.completionIndex]);
       return;
     }
-    const chord = eventChord(event);
+    const chord = eventChord(event, true);
     if (chord) {
       const command = commandForChord(this.options.bindings, chord);
       const action = command ? COMMANDS[command] : undefined;
-      if (command && action && editorCommands.has(command)) {
+      if (command && action && editorCommands.has(command) && (!event.repeat || REPEATABLE.has(action))) {
         event.preventDefault();
         void this.perform(action);
         return;
@@ -860,68 +1415,65 @@ export class EngineView {
     }
     const key = event.key;
     const commandKey = event.ctrlKey || event.metaKey;
-    if (commandKey && key.toLowerCase() === "z") {
+    const lower = key.toLowerCase();
+    if (commandKey && !event.altKey && lower === "z") {
       event.preventDefault();
-      if (event.shiftKey) this.redo();
-      else this.undo(false);
+      this.undo(event.shiftKey);
       return;
     }
-    if (commandKey && key.toLowerCase() === "y") {
+    if (commandKey && !event.altKey && lower === "y") {
       event.preventDefault();
-      this.redo();
+      this.undo(true);
       return;
     }
-    if (commandKey && key.toLowerCase() === "a") {
+    if (commandKey && !event.altKey && !event.shiftKey && lower === "a") {
       event.preventDefault();
-      this.setSelection(selectAll(this.doc));
+      this.setSelection(selectAll(this.doc), { scroll: false });
       return;
     }
-    if (commandKey && key.toLowerCase() === "d") {
+    if (commandKey && !event.altKey && !event.shiftKey && lower === "d") {
       event.preventDefault();
       this.selectNext();
       return;
     }
     if (key === "ArrowLeft" || key === "ArrowRight") {
+      if (event.altKey && !event.shiftKey) return;
       event.preventDefault();
-      this.goal = null;
       const direction = key === "ArrowLeft" ? -1 : 1;
-      const next = commandKey ? moveByWord(this.doc, this.selection, direction, event.shiftKey) : moveByCharacter(this.doc, this.selection, direction, event.shiftKey);
+      const next = commandKey || event.altKey ? moveByWord(this.doc, this.selection, direction, event.shiftKey) : moveByCharacter(this.doc, this.selection, direction, event.shiftKey);
       this.setSelection(next);
       return;
     }
     if (key === "ArrowUp" || key === "ArrowDown") {
+      if (event.altKey) return;
       event.preventDefault();
-      const moved = moveVertical(this.doc, this.selection, key === "ArrowUp" ? -1 : 1, event.shiftKey, this.goal, this.options.tabSize);
-      this.goal = moved.goal;
-      this.setSelection(moved.selection);
+      const direction = key === "ArrowUp" ? -1 : 1;
+      if (commandKey) this.scroller.scrollTop += direction * this.lineHeight();
+      else this.moveVertically(direction, event.shiftKey, 1);
       return;
     }
     if (key === "Home" || key === "End") {
       event.preventDefault();
-      this.goal = null;
       const next = commandKey
         ? moveToDocumentEdge(this.doc, this.selection, key === "Home" ? "start" : "end", event.shiftKey)
-        : moveToLineEdge(this.doc, this.selection, key === "Home" ? "start" : "end", event.shiftKey);
+        : key === "Home"
+          ? smartHome(this.doc, this.selection, event.shiftKey)
+          : moveToLineEdge(this.doc, this.selection, "end", event.shiftKey);
       this.setSelection(next);
       return;
     }
     if (key === "PageUp" || key === "PageDown") {
       event.preventDefault();
-      const amount = Math.max(1, Math.floor((this.scroller.clientHeight || this.lineHeight()) / this.lineHeight()) - 1);
-      let selection = this.selection;
-      let goal = this.goal;
-      for (let step = 0; step < amount; step += 1) {
-        const moved = moveVertical(this.doc, selection, key === "PageUp" ? -1 : 1, event.shiftKey, goal, this.options.tabSize);
-        selection = moved.selection;
-        goal = moved.goal;
-      }
-      this.goal = goal;
-      this.setSelection(selection);
+      const direction = key === "PageUp" ? -1 : 1;
+      const lines = Math.max(1, Math.floor((this.scroller.clientHeight || this.lineHeight()) / this.lineHeight()) - 1);
+      this.scroller.scrollTop += direction * lines * this.lineHeight();
+      this.moveVertically(direction, event.shiftKey, lines);
       return;
     }
     if (key === "Backspace" || key === "Delete") {
       event.preventDefault();
-      this.deleteText(key === "Backspace" ? -1 : 1, commandKey || event.altKey);
+      if (commandKey && event.shiftKey) this.deleteToLineEdge(key === "Backspace" ? -1 : 1);
+      else this.deleteText(key === "Backspace" ? -1 : 1, commandKey || event.altKey);
       return;
     }
     if (key === "Enter") {
@@ -929,40 +1481,145 @@ export class EngineView {
       this.insertEnter();
       return;
     }
-    if (key === "Tab") {
+    if (key === "Tab" && !commandKey && !event.altKey) {
       event.preventDefault();
       if (this.snippet) {
         this.moveSnippet(event.shiftKey ? -1 : 1);
         return;
       }
       if (!event.shiftKey && this.tryEmmet()) return;
-      this.shiftIndent(event.shiftKey ? -1 : 1);
+      this.shiftIndent(event.shiftKey ? -1 : 1, false);
       return;
     }
     if (key === "Escape") {
-      this.snippet = null;
-      this.closeCompletions();
-      this.signature.hidden = true;
+      this.hover.hidden = true;
+      if (this.snippet || !this.signature.hidden) {
+        this.snippet = null;
+        this.signature.hidden = true;
+        return;
+      }
+      if (this.selection.ranges.length > 1) {
+        event.preventDefault();
+        this.setSelection(collapseToPrimary(this.selection));
+        return;
+      }
+      const range = primaryRange(this.selection);
+      if (range.anchor !== range.head && this.findBar.hidden) {
+        event.preventDefault();
+        this.setSelection(selectionOf(range.head));
+        return;
+      }
+      if (!this.findBar.hidden) {
+        event.preventDefault();
+        this.closeFind();
+      }
     }
+  }
+
+  private moveVertically(direction: -1 | 1, extend: boolean, count: number) {
+    if (this.options.wordWrap && count === 1 && this.selection.ranges.length === 1) {
+      const range = primaryRange(this.selection);
+      const head = this.visualMove(range.head, direction);
+      if (head !== null) {
+        this.setSelection(selectionOf(extend ? range.anchor : head, head), { keepGoals: true });
+        return;
+      }
+    }
+    const moved = moveVertical(this.doc, this.selection, direction, extend, this.goals, this.options.tabSize, (line) => this.hidden(line), count);
+    this.setSelection(moved.selection, { keepGoals: true });
+    this.goals = moved.goals;
+  }
+
+  private visualMove(head: number, direction: -1 | 1): number | null {
+    const line = this.doc.lineAt(head);
+    const lineHeight = this.lineHeight();
+    if (!this.rows.has(line.number)) return null;
+    const coords = this.coordsAt(head);
+    if (!coords) return null;
+    const rowTop = this.heights.offsetOf(line.number);
+    const count = Math.max(1, Math.round(this.heights.get(line.number) / lineHeight));
+    const index = Math.round((coords.top - rowTop) / lineHeight);
+    if ((direction < 0 && index <= 0) || (direction > 0 && index >= count - 1)) return null;
+    const goal = this.goals?.[0] ?? coords.left;
+    const targetTop = coords.top + direction * lineHeight;
+    if (targetTop < this.scroller.scrollTop) this.scroller.scrollTop = targetTop;
+    else if (targetTop + lineHeight > this.scroller.scrollTop + this.scroller.clientHeight) this.scroller.scrollTop = targetTop + lineHeight - this.scroller.clientHeight;
+    const space = this.space.getBoundingClientRect();
+    const offset = this.posAtCoords(space.left + goal, space.top + targetTop + lineHeight / 2).offset;
+    this.goals = [goal];
+    return offset;
+  }
+
+  private onBeforeInput(event: InputEvent) {
+    if (this.composing || event.isComposing) return;
+    const type = event.inputType;
+    if (type === "insertText" || type === "insertReplacementText") {
+      const data = event.data ?? event.dataTransfer?.getData("text/plain") ?? "";
+      if (type === "insertReplacementText" && !event.data) return;
+      event.preventDefault();
+      if (data) this.insertText(data.replace(/\r\n?/g, "\n"));
+      return;
+    }
+    if (type === "insertLineBreak" || type === "insertParagraph") {
+      event.preventDefault();
+      this.insertEnter();
+      return;
+    }
+    if (type === "deleteContentBackward" || type === "deleteContentForward") {
+      event.preventDefault();
+      this.deleteText(type === "deleteContentBackward" ? -1 : 1, false);
+      return;
+    }
+    if (type === "deleteWordBackward" || type === "deleteWordForward") {
+      event.preventDefault();
+      this.deleteText(type === "deleteWordBackward" ? -1 : 1, true);
+      return;
+    }
+    if (type === "historyUndo" || type === "historyRedo") {
+      event.preventDefault();
+      this.undo(type === "historyRedo");
+      return;
+    }
+    if (type === "insertFromPaste" || type === "insertFromDrop" || type === "deleteByCut") event.preventDefault();
   }
 
   private onInput() {
-    if (this.composing || this.syncingInput || !this.inputLine) return;
-    const next = this.input.value;
-    if (next === this.inputLine.text) return;
-    const edit = commonEdit(this.inputLine.text, next);
-    const from = this.inputLine.from + edit.from;
-    const to = this.inputLine.from + edit.to;
-    if (edit.insert.length === 1 && from === to) {
-      this.insertText(edit.insert);
-      return;
-    }
-    this.replaceRange(from, to, edit.insert);
+    if (this.composing || this.syncingInput) return;
+    const value = this.input.value;
+    if (!value) return;
+    this.clearInput();
+    this.insertText(value.replace(/\r\n?/g, "\n"));
   }
 
-  private onComposition(_event: CompositionEvent) {
+  private clearInput() {
+    this.syncingInput = true;
+    this.input.value = "";
+    this.syncingInput = false;
+  }
+
+  private onCompositionStart() {
+    this.composing = true;
+    this.clearInput();
+    this.root.classList.add("is-composing");
+    this.input.classList.add("is-composing");
+    this.placeInput();
+  }
+
+  private sizeComposition() {
+    queueMicrotask(() => {
+      const width = measureWidth(this.input.value, this.font());
+      this.input.style.width = `${Math.ceil(width) + 4}px`;
+    });
+  }
+
+  private onCompositionEnd(event: CompositionEvent) {
     this.composing = false;
-    this.onInput();
+    this.root.classList.remove("is-composing");
+    this.input.classList.remove("is-composing");
+    this.input.style.width = "";
+    const text = event.data || this.input.value;
+    this.clearInput();
+    if (text) this.insertText(text.replace(/\r\n?/g, "\n"));
   }
 
   private onPaste(event: ClipboardEvent) {
@@ -971,17 +1628,36 @@ export class EngineView {
     if (text) this.pasteText(text);
   }
 
+  private clipboardPayload(): Clip {
+    const empty = this.selection.ranges.every((range) => range.anchor === range.head);
+    if (empty) {
+      const lines = [...new Set(this.selection.ranges.map((range) => this.doc.lineAt(range.head).number))].sort((left, right) => left - right);
+      const pieces = lines.map((number) => `${this.doc.line(number).text}\n`);
+      return { text: pieces.join(""), pieces, linewise: true };
+    }
+    const pieces = selectionPieces(this.doc, this.selection);
+    return { text: pieces.join("\n"), pieces, linewise: false };
+  }
+
   private onCopy(event: ClipboardEvent, cut: boolean) {
     event.preventDefault();
-    const text = selectionText(this.doc, this.selection);
-    event.clipboardData?.setData("text/plain", text);
-    if (cut && text) this.insertText("");
+    const payload = this.clipboardPayload();
+    this.clip = payload;
+    event.clipboardData?.setData("text/plain", payload.text);
+    if (cut) this.cutSelection(payload);
   }
 
   private async copy(cut: boolean) {
-    const text = selectionText(this.doc, this.selection);
-    if (navigator.clipboard) await navigator.clipboard.writeText(text);
-    if (cut && text) this.insertText("");
+    const payload = this.clipboardPayload();
+    this.clip = payload;
+    if (navigator.clipboard) await navigator.clipboard.writeText(payload.text);
+    if (cut) this.cutSelection(payload);
+  }
+
+  private cutSelection(payload: Clip) {
+    if (this.options.readOnly) return;
+    if (payload.linewise) this.runCommand(deleteLines(this.doc, this.selection));
+    else this.insertText("");
   }
 
   private async paste() {
@@ -990,66 +1666,63 @@ export class EngineView {
   }
 
   private pasteText(text: string) {
-    const normalized = text.replace(/\r\n/g, "\n");
-    const rows = normalized.split("\n");
+    if (this.options.readOnly) return;
+    const normalized = text.replace(/\r\n?/g, "\n");
     const count = this.selection.ranges.length;
-    if (count > 1 && rows.length === count) {
-      this.insertPieces(rows);
+    const clip = this.clip && this.clip.text === normalized ? this.clip : null;
+    const empty = this.selection.ranges.every((range) => range.anchor === range.head);
+    if (clip?.linewise && empty) {
+      const lines = [...new Set(this.selection.ranges.map((range) => this.doc.lineAt(range.head).number))].sort((left, right) => left - right);
+      const pieces = clip.pieces.length === lines.length ? clip.pieces : lines.map(() => clip.text);
+      const changes = lines.map((number, index) => {
+        const from = this.doc.line(number).from;
+        return { from, to: from, insert: pieces[index] ?? clip.text };
+      });
+      this.commit(changes, mapSelection(this.selection, changes));
       return;
     }
-    if (rows.length > 1 && count === 1) {
-      const line = this.doc.lineAt(primaryRange(this.selection).head);
-      const indent = /^[ \t]*/.exec(line.text)?.[0] ?? "";
-      this.insertText(reindentPaste(normalized, indent));
-      return;
+    if (count > 1) {
+      const pieces = clip && clip.pieces.length === count ? clip.pieces : normalized.split("\n").length === count ? normalized.split("\n") : null;
+      if (pieces) {
+        this.insertPieces(pieces);
+        return;
+      }
+    }
+    if (normalized.includes("\n") && count === 1) {
+      const range = primaryRange(this.selection);
+      const line = this.doc.lineAt(rangeEdges(range).from);
+      const before = line.text.slice(0, rangeEdges(range).from - line.from);
+      if (/^[ \t]*$/.test(before)) {
+        this.insertText(reindentPaste(normalized, before));
+        return;
+      }
     }
     this.insertText(normalized);
   }
 
   private insertPieces(pieces: string[]) {
     if (this.options.readOnly) return;
-    const ordered = this.selection.ranges.map((range, index) => ({ range, index })).sort((left, right) => rangeEdges(right.range).from - rangeEdges(left.range).from);
-    this.history.end();
-    this.typedAt = 0;
-    this.snippet = null;
-    const next: { anchor: number; head: number }[] = [];
-    this.history.begin();
-    let touch = this.doc.length;
-    for (const item of ordered) {
-      const edges = rangeEdges(item.range);
-      const insert = pieces[item.index] ?? "";
-      touch = Math.min(touch, edges.from);
-      this.adjustFolds(edges.from, edges.to, insert);
-      this.history.apply(this.doc, edges.from, edges.to, insert);
-      next.push({ anchor: edges.from + insert.length, head: edges.from + insert.length });
-    }
-    this.history.end();
-    this.selection = { ranges: next, primary: 0 };
-    this.afterEdit(touch, pieces.join("\n"));
-  }
-
-  private replaceRange(from: number, to: number, insert: string) {
-    if (this.options.readOnly) return;
-    this.history.end();
-    this.typedAt = 0;
-    this.history.begin();
-    this.adjustFolds(from, to, insert);
-    this.history.apply(this.doc, from, to, insert);
-    this.history.end();
-    this.selection = selectionOf(from + insert.length);
-    this.afterEdit(from, insert);
+    const ordered = this.selection.ranges
+      .map((range, index) => ({ edges: rangeEdges(range), index }))
+      .sort((left, right) => left.edges.from - right.edges.from);
+    const changes = ordered.map((item, position) => ({ from: item.edges.from, to: item.edges.to, insert: pieces[position] ?? "" }));
+    let shift = 0;
+    const ranges = changes.map((change) => {
+      const head = change.from + shift + change.insert.length;
+      shift += change.insert.length - (change.to - change.from);
+      return { anchor: head, head };
+    });
+    this.commit(changes, normalizeSelection(ranges, this.selection.primary));
   }
 
   private insertEnter() {
     if (this.options.readOnly) return;
-    const ranges = [...this.selection.ranges].sort((left, right) => rangeEdges(right).from - rangeEdges(left).from);
-    this.history.end();
-    this.typedAt = 0;
     this.snippet = null;
-    const next: { anchor: number; head: number }[] = [];
-    this.history.begin();
+    const ranges = this.orderedRanges();
+    this.history.begin(this.selection, "other");
+    this.trackedHeads = [];
     let touch = this.doc.length;
-    for (const range of ranges) {
+    for (const { range } of ranges) {
       const edges = rangeEdges(range);
       touch = Math.min(touch, edges.from);
       const line = this.doc.lineAt(edges.from);
@@ -1064,58 +1737,49 @@ export class EngineView {
         insert = edit.insert;
         cursor = edit.cursor;
       }
-      this.adjustFolds(edges.from, edges.to, insert);
-      this.history.apply(this.doc, edges.from, edges.to, insert);
-      const head = edges.from + cursor;
-      next.push({ anchor: head, head });
+      this.edit(edges.from, edges.to, insert);
+      this.trackedHeads.push(edges.from + cursor);
     }
-    this.history.end();
-    this.selection = { ranges: next, primary: 0 };
-    this.afterEdit(touch, "\n");
+    this.finishTracked(ranges, touch, "\n");
   }
 
   private insertText(text: string) {
     if (this.options.readOnly) return;
-    const lengthBefore = this.doc.length;
-    const ranges = [...this.selection.ranges].sort((left, right) => rangeEdges(right).from - rangeEdges(left).from);
-    const only = ranges.length === 1 ? rangeEdges(ranges[0]!) : null;
-    const preview = only && text.length === 1 ? this.typedExpansion(only.from, only.to, text) : null;
-    const burstInsert = preview?.insert ?? text;
-    const burst = !this.rectangular && Boolean(only && only.from === only.to && burstInsert.length === 1 && burstInsert !== "\n");
-    const now = Date.now();
-    if (burst && only && now - this.typedAt < 800 && this.history.extend(this.doc, only.from, only.to, burstInsert)) {
-      this.shiftStops(only.from, only.to - only.from, burstInsert.length);
-      const head = this.reindentAt(preview?.head ?? only.from + burstInsert.length);
-      this.selection = { ranges: [{ anchor: head, head }], primary: 0 };
-      this.typedAt = now;
-      this.afterEdit(only.from, text, this.plainInsert(text, lengthBefore, ranges.length));
-      return;
-    }
-    this.history.end();
-    const next: { anchor: number; head: number }[] = [];
-    this.history.begin();
+    const ranges = this.orderedRanges();
+    const single = text.length > 0 && [...text].length === 1;
+    const kind: HistoryKind =
+      single && text !== "\n" && !this.rectangular && ranges.every(({ range }) => range.anchor === range.head) ? (/\s/.test(text) ? "other" : "type") : "other";
+    this.history.begin(this.selection, kind);
+    this.trackedHeads = [];
     let touch = this.doc.length;
-    for (const range of ranges) {
+    for (const { range } of ranges) {
       const edges = rangeEdges(range);
       touch = Math.min(touch, edges.from);
       const pad = this.rectPad(edges, text);
-      const closed = text.length === 1 ? this.typedExpansion(edges.from, edges.to, text) : null;
+      const closed = single ? this.typedExpansion(edges.from, edges.to, text) : null;
       const typed = closed?.insert ?? text;
       const insert = pad + typed;
       const head = (closed?.head ?? edges.from + text.length) + pad.length;
-      this.adjustFolds(edges.from, edges.to, insert);
-      this.history.apply(this.doc, edges.from, edges.to, insert);
-      const placed = this.reindentAt(head);
-      next.push({ anchor: placed, head: placed });
+      this.edit(edges.from, edges.to, insert);
+      const placed = single ? this.reindentAt(head) : head;
+      this.trackedHeads.push(placed);
     }
-    if (!burst) this.history.end();
-    this.typedAt = burst ? now : 0;
-    this.selection = { ranges: next, primary: 0 };
-    this.afterEdit(touch, text, this.plainInsert(text, lengthBefore, ranges.length));
+    this.finishTracked(ranges, touch, text);
   }
 
-  private plainInsert(text: string, lengthBefore: number, carets: number): boolean {
-    return carets === 1 && text.length === 1 && this.doc.length === lengthBefore + 1 && !/[\n()[\]{}'"<>`]/.test(text);
+  private orderedRanges(): { range: Range; index: number }[] {
+    return this.selection.ranges
+      .map((range, index) => ({ range, index }))
+      .sort((left, right) => rangeEdges(right.range).from - rangeEdges(left.range).from);
+  }
+
+  private finishTracked(ranges: { range: Range; index: number }[], touch: number, inserted: string) {
+    const heads = this.trackedHeads ?? [];
+    this.trackedHeads = null;
+    const primary = ranges.findIndex((item) => item.index === this.selection.primary);
+    this.selection = clampSelection(this.doc, normalizeSelection(heads.map((head) => ({ anchor: head, head })), Math.max(0, primary)));
+    this.history.end(this.selection);
+    this.afterEdit(touch, inserted);
   }
 
   private typedExpansion(from: number, to: number, typed: string): { insert: string; head: number } | null {
@@ -1123,133 +1787,239 @@ export class EngineView {
       const closing = htmlClosingTag(this.doc.slice(this.doc.lineAt(from).from, from));
       if (closing) return { insert: `>${closing}`, head: from + 1 };
     }
-    return autoClose(this.doc.toString(), from, to, typed, this.behavior().brackets);
+    const start = Math.max(0, from - 1);
+    const window = this.doc.slice(start, Math.min(this.doc.length, to + 1));
+    const result = autoClose(window, from - start, to - start, typed, this.behavior().brackets);
+    return result ? { insert: result.insert, head: result.head + start } : null;
   }
 
   private reindentAt(head: number): number {
     const behavior = this.behavior();
     if (!behavior.indent?.decrease && !behavior.htmlTags) return head;
     const line = this.doc.lineAt(Math.min(head, this.doc.length));
-    const updated = reindentLine(this.doc.toString(), line.from, line.text, head - line.from, this.options.tabSize, this.options.useTabs, behavior);
+    const windowStart = this.doc.line(Math.max(1, line.number - 3000)).from;
+    const text = this.doc.slice(windowStart, line.to);
+    const updated = reindentLine(text, line.from - windowStart, line.text, head - line.from, this.options.tabSize, this.options.useTabs, behavior);
     if (!updated) return head;
-    this.shiftStops(line.from, line.text.length - updated.text.length, 0);
-    this.history.apply(this.doc, line.from, line.to, updated.text);
+    this.edit(line.from, line.to, updated.text);
     return line.from + updated.column;
   }
 
   private deleteText(direction: -1 | 1, byWord: boolean) {
     if (this.options.readOnly) return;
-    this.history.end();
-    this.typedAt = 0;
-    const ranges = [...this.selection.ranges].sort((left, right) => rangeEdges(right).from - rangeEdges(left).from);
-    const next: { anchor: number; head: number }[] = [];
-    this.history.begin();
-    let touch = this.doc.length;
-    for (const range of ranges) {
+    const changes: Change[] = [];
+    const pairs = new Set((this.behavior().brackets ?? [["(", ")"], ["[", "]"], ["{", "}"], ['"', '"'], ["'", "'"]]).map((item) => item.join("")));
+    for (const range of this.selection.ranges) {
       const edges = rangeEdges(range);
       let from = edges.from;
       let to = edges.to;
       if (from === to) {
-        const text = this.doc.toString();
-        if (direction < 0 && byWord) from = moveByWord(this.doc, selectionOf(from), -1, false).ranges[0]?.head ?? from;
-        else if (direction > 0 && byWord) to = moveByWord(this.doc, selectionOf(to), 1, false).ranges[0]?.head ?? to;
-        else if (direction < 0) {
-          const pair = `${text[from - 1] ?? ""}${text[from] ?? ""}`;
-          const pairs = new Set((this.behavior().brackets ?? [["(", ")"], ["[", "]"], ["{", "}"], ['"', '"'], ["'", "'"]]).map((item) => item.join("")));
-          if (pairs.has(pair)) {
-            from -= 1;
-            to += 1;
-          } else from = stepBackward(text, from);
-        } else to = Math.min(this.doc.length, to + 1);
+        const line = this.doc.lineAt(from);
+        const local = from - line.from;
+        if (direction < 0) {
+          if (byWord) from = wordStep(this.doc, from, -1);
+          else if (local === 0) from = Math.max(0, from - 1);
+          else {
+            const pair = `${line.text[local - 1] ?? ""}${line.text[local] ?? ""}`;
+            const indent = indentDeleteStart(line.text, local, this.options.tabSize);
+            if (pairs.has(pair) && pair.length === 2) {
+              from -= 1;
+              to += 1;
+            } else if (indent !== null) from = line.from + indent;
+            else from = line.from + stepBackward(line.text, local);
+          }
+        } else if (byWord) to = wordStep(this.doc, to, 1);
+        else if (local >= line.text.length) to = Math.min(this.doc.length, to + 1);
+        else to = line.from + stepForward(line.text, local);
       }
-      touch = Math.min(touch, from);
-      this.adjustFolds(from, to, "");
-      this.history.apply(this.doc, from, to, "");
-      next.push({ anchor: from, head: from });
+      if (from < to) changes.push({ from, to, insert: "" });
     }
-    this.history.end();
-    this.selection = { ranges: next, primary: 0 };
-    this.afterEdit(touch, "");
+    if (changes.length === 0) return;
+    const merged = mergeChanges(changes);
+    let shift = 0;
+    const heads = merged.map((change) => {
+      const head = change.from + shift;
+      shift -= change.to - change.from;
+      return head;
+    });
+    const collapsed = this.selection.ranges.every((range) => range.anchor === range.head);
+    this.commit(merged, normalizeSelection(heads.map((head) => ({ anchor: head, head })), 0), collapsed && !byWord ? "delete" : "other");
   }
 
-  private afterEdit(offset: number, inserted: string, patch = false) {
-    const line = this.doc.lineAt(Math.min(offset, this.doc.length)).number;
-    this.dirty = line;
+  private deleteToLineEdge(direction: -1 | 1) {
+    if (this.options.readOnly) return;
+    const changes = this.selection.ranges.map((range) => {
+      const line = this.doc.lineAt(range.head);
+      return direction < 0 ? { from: line.from, to: range.head, insert: "" } : { from: range.head, to: line.to, insert: "" };
+    });
+    const merged = mergeChanges(changes.filter((change) => change.from < change.to));
+    if (merged.length === 0) return;
+    this.commit(merged, mapSelection(collapseAll(this.selection), merged));
+  }
+
+  private runCommand(result: { changes: Change[]; selection: Selection }) {
+    if (this.options.readOnly) return;
+    this.commit(result.changes, result.selection);
+  }
+
+  private commit(changes: Change[], selection: Selection, kind: HistoryKind = "other") {
+    if (this.options.readOnly) return;
+    if (changes.length === 0) {
+      this.setSelection(selection);
+      return;
+    }
+    const merged = mergeChanges(changes);
+    this.snippet = null;
+    this.history.begin(this.selection, kind);
+    for (let index = merged.length - 1; index >= 0; index -= 1) {
+      const change = merged[index];
+      if (change) this.edit(change.from, change.to, change.insert);
+    }
+    this.selection = clampSelection(this.doc, selection);
+    this.history.end(this.selection);
+    this.afterEdit(merged[0]?.from ?? 0, merged.map((change) => change.insert).join(""));
+  }
+
+  private edit(from: number, to: number, insert: string) {
+    const removed = this.doc.slice(from, to);
+    if (removed === insert) return;
+    const line = this.doc.lineAt(from).number;
+    const removedLines = newlineCount(removed);
+    const insertedLines = newlineCount(insert);
+    const foldCount = this.folds.length;
+    this.adjustFolds(from, to, insert);
+    this.history.apply(this.doc, from, to, insert);
+    if (removedLines !== insertedLines) {
+      this.heights.splice(line + 1, removedLines, insertedLines, this.lineHeight());
+      for (const [number, row] of this.rows) {
+        if (number < line) continue;
+        row.el.remove();
+        this.rows.delete(number);
+      }
+    }
+    if (this.folds.length !== foldCount) this.applyFoldHeights();
+    this.invalidate(line);
+    if (this.trackedHeads) {
+      const delta = insert.length - (to - from);
+      this.trackedHeads = this.trackedHeads.map((head) => (head >= to ? head + delta : head > from ? Math.min(head, from + insert.length) : head));
+    }
+  }
+
+  private afterEdit(offset: number, inserted: string) {
     this.folds = this.folds.filter((fold) => fold.end <= this.doc.lineCount && fold.start >= 1);
     this.providedFolds = this.providedFolds.filter((fold) => fold.end <= this.doc.lineCount && fold.start >= 1);
-    this.goal = null;
+    this.goals = null;
+    this.expandStack = [];
     this.closeCompletions();
     if (!this.colorApplying && !this.colorPicker.hidden) this.closeColor();
-    const sameLines = this.heights.length === this.doc.lineCount;
-    const patched = patch && sameLines && !inserted.includes("\n") && this.shiftStructure(offset) && this.paintTouched(line, offset);
-    if (!patched) {
-      this.states.splice(line);
-      if (!sameLines) this.resetHeights();
-      this.paint();
-    }
+    this.paint();
     this.revealHead();
     this.handlers.onChange(this.doc.toString());
     this.report();
     this.scheduleLanguage();
     if (inserted.endsWith("(") || inserted.endsWith(",")) void this.loadSignature();
-    else this.signature.hidden = true;
+    else if (inserted.endsWith(")")) this.signature.hidden = true;
     if (!this.formatting && !this.snippet && (inserted.endsWith("}") || inserted.includes("\n"))) void this.formatTyped(offset);
   }
 
   private undo(redo: boolean) {
-    const group = redo ? this.history.redo(this.doc) : this.history.undo(this.doc);
-    if (!group?.[0]) return;
-    const edit = redo ? group[group.length - 1] : group[0];
-    const head = redo && edit ? edit.from + edit.inserted.length : edit?.from ?? 0;
-    this.selection = selectionOf(head);
-    this.states = [];
-    this.dirty = 1;
-    this.resetHeights();
+    if (this.options.readOnly) return;
+    const lines = this.doc.lineCount;
+    const result: HistoryResult | null = redo ? this.history.redo(this.doc) : this.history.undo(this.doc);
+    if (!result) return;
+    if (this.doc.lineCount !== lines) {
+      this.folds = [];
+      this.resetHeights();
+      this.clearRows();
+    }
+    this.invalidate(this.doc.lineAt(Math.min(result.from, this.doc.length)).number);
+    const fallback = redo ? (result.edits[result.edits.length - 1]?.from ?? 0) + (result.edits[result.edits.length - 1]?.inserted.length ?? 0) : result.edits[0]?.from ?? 0;
+    this.selection = clampSelection(this.doc, result.selection ?? selectionOf(fallback));
+    this.snippet = null;
+    this.goals = null;
+    this.closeCompletions();
     this.paint();
     this.revealHead();
     this.handlers.onChange(this.doc.toString());
     this.report();
+    this.scheduleLanguage();
   }
 
-  private redo() {
-    this.undo(true);
-  }
-
-  private setSelection(selection: Selection) {
-    this.selection = selection;
+  private setSelection(selection: Selection, options: SelectionOptions = {}) {
+    const next = clampSelection(this.doc, selection);
+    const changed = !sameSelection(next, this.selection);
+    if (changed && options.recordCursor !== false) {
+      this.cursorHistory.push(this.selection);
+      if (this.cursorHistory.length > 100) this.cursorHistory.shift();
+    }
+    this.selection = next;
+    if (changed) this.wordSelected = false;
+    if (!options.keepGoals) this.goals = null;
+    if (!options.keepStack) this.expandStack = [];
     if (!this.rectHold) this.rectangular = false;
     if (!this.snippetNav) this.snippet = null;
-    this.closeCompletions();
+    if (changed) this.closeCompletions();
     this.paint();
-    this.revealHead();
+    if (options.scroll !== false) this.revealHead();
     this.report();
   }
 
-  private revealHead() {
-    const line = this.doc.lineAt(primaryRange(this.selection).head).number;
-    const top = this.offsetOf(line);
-    const bottom = top + (this.heights[line - 1] ?? this.lineHeight());
-    if (top < this.scroller.scrollTop) this.scroller.scrollTop = top;
-    else if (bottom > this.scroller.scrollTop + this.scroller.clientHeight) {
-      this.scroller.scrollTop = bottom - this.scroller.clientHeight;
-    }
+  private cursorUndo() {
+    const previous = this.cursorHistory.pop();
+    if (!previous) return;
+    this.setSelection(previous, { recordCursor: false });
   }
 
-  private scrollTo(line: number) {
-    this.scroller.scrollTop = this.offsetOf(line);
+  private expandSelection() {
+    const next = expandSelection(this.doc, this.selection);
+    if (sameSelection(next, this.selection)) return;
+    const stack = [...this.expandStack, this.selection];
+    this.setSelection(next, { keepStack: true });
+    this.expandStack = stack;
   }
 
-  private report() {
+  private shrinkSelection() {
+    const previous = this.expandStack.pop();
+    if (!previous) return;
+    const stack = this.expandStack;
+    this.setSelection(previous, { keepStack: true });
+    this.expandStack = stack;
+  }
+
+  private jumpToBracket() {
     const head = primaryRange(this.selection).head;
-    const line = this.doc.lineAt(head);
-    const range = viewportFromHeights(this.scroller.scrollTop, this.scroller.clientHeight || this.lineHeight(), this.heights, 0);
-    this.handlers.onCursor(head, this.scroller.scrollTop, line.number, head - line.from + 1, range.from);
+    const bracket = this.findMatchingBracket(head);
+    if (!bracket) return;
+    const target = bracket.from === head || bracket.from === head - 1 ? bracket.to : bracket.from;
+    this.setSelection(selectionOf(target));
   }
 
-  private onMouseDown(event: MouseEvent) {
-    if (event.button !== 0) return;
+  private selectLines() {
+    const ranges = this.selection.ranges.map((range) => {
+      const edges = rangeEdges(range);
+      const start = lineRangeAt(this.doc, edges.from);
+      const end = lineRangeAt(this.doc, edges.to);
+      const extend = edges.from === start.from && edges.to === end.from && edges.to > edges.from;
+      const to = extend ? lineRangeAt(this.doc, edges.to).to : end.to;
+      return { anchor: start.from, head: to };
+    });
+    this.setSelection(normalizeSelection(ranges, this.selection.primary));
+  }
+
+  private clickCount(event: PointerEvent): number {
+    const now = event.timeStamp || performance.now();
+    const near = Math.abs(event.clientX - this.clicks.x) < 5 && Math.abs(event.clientY - this.clicks.y) < 5;
+    const count = near && now - this.clicks.time < 450 ? (this.clicks.count % 3) + 1 : 1;
+    this.clicks = { count, time: now, x: event.clientX, y: event.clientY };
+    return count;
+  }
+
+  private onPointerDown(event: PointerEvent) {
+    if (event.button !== 0 || event.pointerType === "touch") return;
     const target = event.target;
     if (!(target instanceof Element)) return;
+    if (target === this.scroller && event.clientX > this.scroller.getBoundingClientRect().left + this.scroller.clientWidth) return;
+    if (target === this.scroller && event.clientY > this.scroller.getBoundingClientRect().top + this.scroller.clientHeight) return;
     const swatch = target.closest(".qe-swatch");
     if (swatch instanceof HTMLElement) {
       event.preventDefault();
@@ -1264,21 +2034,31 @@ export class EngineView {
       return;
     }
     const fold = target.closest("[data-fold]");
-    if (fold instanceof HTMLElement) {
+    if (fold instanceof HTMLElement && !fold.classList.contains("is-empty")) {
       event.preventDefault();
       this.toggleFold(Number(fold.dataset.fold));
       return;
     }
-    const point = this.pointAt(event);
-    if (!point) return;
-    event.preventDefault();
-    this.focus();
-    if (event.detail === 2) {
-      this.setSelection(selectWord(this.doc, point.offset));
+    const unfold = target.closest("[data-unfold]");
+    if (unfold instanceof HTMLElement) {
+      event.preventDefault();
+      this.unfoldAt(Number(unfold.dataset.unfold));
       return;
     }
-    if (event.detail === 3) {
-      this.setSelection(selectLine(this.doc, point.offset));
+    event.preventDefault();
+    this.focus();
+    window.clearTimeout(this.hoverTimer);
+    this.hover.hidden = true;
+    const count = this.clickCount(event);
+    const point = this.posAtCoords(event.clientX, event.clientY);
+    this.scroller.setPointerCapture(event.pointerId);
+    this.dragPointer = { x: event.clientX, y: event.clientY };
+    const inGutter = target.closest(".qe-gutter") !== null;
+    if (inGutter) {
+      const lineRange = lineRangeAt(this.doc, point.offset);
+      const origin = event.shiftKey ? this.anchorUnit("line") : lineRange;
+      this.drag = { kind: "gutter", origin };
+      this.setSelection(selectionOf(...rangeTuple(extendByUnit(this.doc, origin, point.offset, "line"))), { scroll: false });
       return;
     }
     if (event.altKey && event.shiftKey) {
@@ -1286,66 +2066,165 @@ export class EngineView {
       this.rectHold = true;
       this.rectAnchorColumn = point.column;
       this.rectHeadColumn = point.column;
-      this.drag = { mode: "rect", ...point };
-      this.setSelection(rectangularSelection(this.doc, point.line, point.column, point.line, point.column, this.options.tabSize));
+      this.drag = { kind: "rect", line: point.line, column: point.column };
+      this.setSelection(rectangularSelection(this.doc, point.line, point.column, point.line, point.column, this.options.tabSize), { scroll: false });
       return;
     }
+    const unit: SelectionUnit = count === 3 ? "line" : count === 2 ? "word" : "char";
     if (event.altKey) {
-      this.drag = { mode: "caret", ...point };
-      this.setSelection(addRange(this.selection, { anchor: point.offset, head: point.offset }));
+      const origin = unitRangeAt(this.doc, point.offset, unit);
+      const base = this.selection.ranges.map((range) => ({ ...range }));
+      this.drag = { kind: "select", unit, origin, add: true, base, primary: this.selection.primary };
+      this.setSelection(addRange(this.selection, { anchor: origin.from, head: origin.to }), { scroll: false });
       return;
     }
-    const anchor = event.shiftKey ? primaryRange(this.selection).anchor : point.offset;
-    this.drag = { mode: "extend", ...point };
-    this.goal = null;
-    this.setSelection(selectionOf(anchor, point.offset));
+    if (event.shiftKey) {
+      const origin = this.anchorUnit(unit);
+      this.drag = { kind: "select", unit, origin, add: false, base: [], primary: 0 };
+      this.setSelection(selectionOf(...rangeTuple(extendByUnit(this.doc, origin, point.offset, unit))), { scroll: false });
+      return;
+    }
+    if (count === 1 && !this.options.readOnly) {
+      const inside = this.selection.ranges.find((range) => {
+        const edges = rangeEdges(range);
+        return edges.from < edges.to && point.offset > edges.from && point.offset < edges.to;
+      });
+      if (inside) {
+        this.drag = { kind: "pending-move", offset: point.offset, x: event.clientX, y: event.clientY };
+        return;
+      }
+    }
+    const origin = unitRangeAt(this.doc, point.offset, unit);
+    this.drag = { kind: "select", unit, origin, add: false, base: [], primary: 0 };
+    this.goals = null;
+    this.setSelection(selectionOf(origin.from, origin.to), { scroll: false });
   }
 
-  private onMouseMove(event: MouseEvent) {
+  private anchorUnit(unit: SelectionUnit): { from: number; to: number } {
+    const anchor = primaryRange(this.selection).anchor;
+    if (unit === "char") return { from: anchor, to: anchor };
+    const range = unitRangeAt(this.doc, anchor, unit);
+    return range;
+  }
+
+  private onPointerMove(event: PointerEvent) {
     if (!this.drag) {
-      this.scheduleHover(event);
+      if (event.buttons === 0) this.scheduleHover(event);
       return;
     }
-    const point = this.pointAt(event);
-    if (!point) return;
-    if (this.drag.mode === "rect") {
+    this.dragPointer = { x: event.clientX, y: event.clientY };
+    this.autoScroll.update(event.clientX, event.clientY);
+    this.dragTo(event.clientX, event.clientY);
+  }
+
+  private dragTo(x: number, y: number) {
+    const drag = this.drag;
+    if (!drag) return;
+    if (drag.kind === "pending-move") {
+      if (Math.abs(x - drag.x) < 4 && Math.abs(y - drag.y) < 4) return;
+      const range = this.selection.ranges.find((item) => {
+        const edges = rangeEdges(item);
+        return drag.offset > edges.from && drag.offset < edges.to;
+      });
+      if (!range) {
+        this.drag = null;
+        return;
+      }
+      const edges = rangeEdges(range);
+      this.drag = { kind: "move", text: this.doc.slice(edges.from, edges.to), from: edges.from, to: edges.to, drop: null };
+      this.root.classList.add("is-dragging-text");
+      this.dragTo(x, y);
+      return;
+    }
+    const point = this.posAtCoords(x, y);
+    if (drag.kind === "move") {
+      drag.drop = point.offset > drag.from && point.offset < drag.to ? null : point.offset;
+      this.showDropCaret(drag.drop);
+      return;
+    }
+    if (drag.kind === "rect") {
       this.rectHeadColumn = point.column;
-      this.setSelection(rectangularSelection(this.doc, this.drag.line, this.drag.column, point.line, point.column, this.options.tabSize));
+      this.setSelection(rectangularSelection(this.doc, drag.line, drag.column, point.line, point.column, this.options.tabSize), { scroll: false });
       return;
     }
-    const anchor = this.drag.mode === "extend" ? primaryRange(this.selection).anchor : this.drag.offset;
-    this.setSelection(selectionOf(anchor, point.offset));
-  }
-
-  private pointAt(event: MouseEvent): { line: number; column: number; offset: number } | null {
-    const row = event.target instanceof Element ? event.target.closest(".qe-row") : null;
-    const chosen = row instanceof HTMLElement ? row : this.rowFromY(event.clientY);
-    if (!chosen) return null;
-    const number = Number(chosen.dataset.line);
-    const line = this.doc.line(number);
-    const code = chosen.querySelector(".qe-code");
-    if (!(code instanceof HTMLElement)) return { line: number, column: 0, offset: line.from };
-    const rect = code.getBoundingClientRect();
-    const offset = line.from + offsetFromX(line.text, event.clientX - rect.left, this.font(), this.options.tabSize);
-    return { line: number, column: columnOf(line.text, offset - line.from, this.options.tabSize), offset };
-  }
-
-  private rowFromY(clientY: number): HTMLElement | null {
-    const rows = [...this.windowPane.querySelectorAll<HTMLElement>(".qe-row")];
-    let found = rows[0] ?? null;
-    for (const row of rows) {
-      const rect = row.getBoundingClientRect();
-      if (clientY >= rect.top) found = row;
+    if (drag.kind === "gutter") {
+      this.setSelection(selectionOf(...rangeTuple(extendByUnit(this.doc, drag.origin, point.offset, "line"))), { scroll: false });
+      return;
     }
-    return found;
+    const range = extendByUnit(this.doc, drag.origin, point.offset, drag.unit);
+    if (drag.add) this.setSelection(normalizeSelection([...drag.base, range], drag.base.length), { scroll: false });
+    else this.setSelection(selectionOf(range.anchor, range.head), { scroll: false });
   }
 
-  private font(): string {
-    return `${this.options.fontSize}px ${this.options.fontFamily}`;
+  private onPointerUp(event: PointerEvent) {
+    const drag = this.drag;
+    if (!drag) return;
+    if (this.scroller.hasPointerCapture(event.pointerId)) this.scroller.releasePointerCapture(event.pointerId);
+    if (drag.kind === "pending-move") {
+      this.drag = null;
+      this.setSelection(selectionOf(drag.offset));
+    } else if (drag.kind === "move") {
+      const copy = event.ctrlKey || event.metaKey;
+      this.endDrag();
+      if (drag.drop !== null) this.moveText(drag, drag.drop, copy);
+      return;
+    }
+    this.endDrag();
   }
 
-  private charWidth(): number {
-    return measureWidth("0", this.font());
+  private endDrag() {
+    this.autoScroll.stop();
+    this.drag = null;
+    this.dragPointer = null;
+    this.rectHold = false;
+    this.root.classList.remove("is-dragging-text");
+    this.hideDropCaret();
+  }
+
+  private moveText(drag: { text: string; from: number; to: number }, drop: number, copy: boolean) {
+    if (this.options.readOnly) return;
+    const changes: Change[] = [{ from: drop, to: drop, insert: drag.text }];
+    if (!copy) changes.push({ from: drag.from, to: drag.to, insert: "" });
+    const removedBefore = !copy && drag.to <= drop ? drag.to - drag.from : 0;
+    const start = drop - removedBefore;
+    this.commit(changes, selectionOf(start, start + drag.text.length));
+  }
+
+  private showDropCaret(offset: number | null) {
+    if (offset === null) {
+      this.hideDropCaret();
+      return;
+    }
+    const coords = this.coordsAt(offset);
+    if (!coords) return;
+    this.dropCaret ??= element("div", "qe-caret qe-drop-caret");
+    this.dropCaret.style.left = `${coords.left}px`;
+    this.dropCaret.style.top = `${coords.top}px`;
+    this.dropCaret.style.height = `${this.lineHeight()}px`;
+    if (!this.dropCaret.isConnected) this.caretLayer.append(this.dropCaret);
+  }
+
+  private hideDropCaret() {
+    this.dropCaret?.remove();
+  }
+
+  private onExternalDragOver(event: DragEvent) {
+    if (this.options.readOnly || !event.dataTransfer?.types.includes("text/plain")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    this.showDropCaret(this.posAtCoords(event.clientX, event.clientY).offset);
+  }
+
+  private onExternalDrop(event: DragEvent) {
+    this.hideDropCaret();
+    if (this.options.readOnly) return;
+    const text = event.dataTransfer?.getData("text/plain");
+    if (!text) return;
+    event.preventDefault();
+    const at = this.posAtCoords(event.clientX, event.clientY).offset;
+    const normalized = text.replace(/\r\n?/g, "\n");
+    this.focus();
+    this.commit([{ from: at, to: at, insert: normalized }], selectionOf(at, at + normalized.length));
   }
 
   private onMinimap(event: MouseEvent) {
@@ -1358,9 +2237,12 @@ export class EngineView {
 
   private openFind(replace: boolean) {
     this.findBar.hidden = false;
+    this.gotoRow.hidden = true;
     this.replaceRow.hidden = this.options.readOnly || !replace;
-    const selected = selectionText(this.doc, this.selection);
-    if (selected && !selected.includes("\n")) this.findInput.value = selected;
+    const range = primaryRange(this.selection);
+    const edges = rangeEdges(range);
+    const selected = edges.from === edges.to ? wordAt(this.doc.slice(this.doc.lineAt(range.head).from, this.doc.lineAt(range.head).to), range.head - this.doc.lineAt(range.head).from, this.behavior().wordPattern).text : this.doc.slice(edges.from, edges.to);
+    if (selected && !selected.includes("\n") && selected.length < 500) this.findInput.value = selected;
     this.query = { ...this.query, search: this.findInput.value, replace: this.replaceInput.value };
     this.findInput.focus();
     this.findInput.select();
@@ -1377,20 +2259,37 @@ export class EngineView {
   private openGoto() {
     this.findBar.hidden = false;
     this.gotoRow.hidden = false;
+    this.gotoInput.value = String(this.doc.lineAt(primaryRange(this.selection).head).number);
     this.gotoInput.focus();
     this.gotoInput.select();
   }
 
   private goToInput() {
-    const line = Number(this.gotoInput.value);
-    if (Number.isFinite(line)) this.revealLine(line);
+    const [lineText, columnText] = this.gotoInput.value.split(/[:,]/);
+    const line = Number(lineText);
+    if (!Number.isFinite(line) || line < 1) return;
+    const info = this.doc.line(Math.floor(line));
+    const column = Number(columnText);
+    this.findBar.hidden = true;
+    this.gotoRow.hidden = true;
+    this.revealLine(info.number);
+    if (Number.isFinite(column) && column > 1) {
+      this.setSelection(selectionOf(Math.min(info.to, info.from + Math.floor(column) - 1)));
+    }
   }
 
   private find(direction: 1 | -1) {
+    if (!this.query.search) {
+      this.openFind(false);
+      return;
+    }
     const text = this.doc.toString();
-    const head = primaryRange(this.selection).head;
-    const match = direction > 0 ? nextMatch(text, this.query, head, true) : previousMatch(text, this.query, head, true);
+    const range = primaryRange(this.selection);
+    const edges = rangeEdges(range);
+    const start = direction > 0 ? edges.to : edges.from;
+    const match = direction > 0 ? nextMatch(text, this.query, start, true) : previousMatch(text, this.query, start, true);
     if (!match) return;
+    this.unfoldAt(this.doc.lineAt(match.from).number);
     this.setSelection(selectionOf(match.from, match.to));
   }
 
@@ -1400,104 +2299,201 @@ export class EngineView {
     if (all) {
       const result = replaceAll(text, this.query, this.query.replace ?? "");
       if (result.count === 0) return;
-      this.folds = [];
-      this.history.apply(this.doc, 0, this.doc.length, result.text);
-      this.selection = selectionOf(0);
-      this.afterEdit(0, result.text);
+      const change = commonEdit(text, result.text);
+      this.commit([change], selectionOf(change.from));
       return;
     }
-    const result = replaceOne(text, this.query, this.query.replace ?? "", primaryRange(this.selection).head);
+    const result = replaceOne(text, this.query, this.query.replace ?? "", rangeEdges(primaryRange(this.selection)).from);
     if (!result) return;
-    this.folds = [];
-    this.history.apply(this.doc, 0, this.doc.length, result.text);
-    this.selection = selectionOf(result.cursor);
-    this.afterEdit(0, result.text);
+    const change = commonEdit(text, result.text);
+    this.commit([change], selectionOf(result.cursor));
+    this.find(1);
   }
 
   private selectMatches() {
-    const matches = searchMatches(this.doc.toString(), this.query);
+    const matches = this.searchResults().length > 0 ? this.searchResults() : searchMatches(this.doc.toString(), this.query);
     if (matches.length === 0) return;
-    this.selection = {
-      ranges: matches.map((match) => ({ anchor: match.from, head: match.to })),
-      primary: 0,
-    };
-    this.paint();
-    this.report();
+    const head = primaryRange(this.selection).head;
+    const primary = Math.max(0, matches.findIndex((match) => match.to >= head));
+    this.setSelection({ ranges: matches.map((match) => ({ anchor: match.from, head: match.to })), primary }, { scroll: false });
+    this.focus();
+  }
+
+  private occurrenceNeedle(): string | null {
+    const edges = rangeEdges(primaryRange(this.selection));
+    return edges.from === edges.to ? null : this.doc.slice(edges.from, edges.to);
   }
 
   private selectNext() {
-    const current = primaryRange(this.selection);
-    const edges = rangeEdges(current);
-    const text = this.doc.toString();
-    const needle = edges.from === edges.to ? wordAt(text, current.head, this.behavior().wordPattern).text : text.slice(edges.from, edges.to);
+    const range = primaryRange(this.selection);
+    const edges = rangeEdges(range);
+    if (edges.from === edges.to) {
+      const word = wordRangeAt(this.doc, range.head);
+      if (word.from === word.to || !/[\p{L}\p{N}_$]/u.test(this.doc.slice(word.from, word.to))) return;
+      const ranges = this.selection.ranges.map((item) => (item === range ? { anchor: word.from, head: word.to } : item));
+      this.setSelection(normalizeSelection(ranges, this.selection.primary));
+      this.wordSelected = true;
+      return;
+    }
+    const needle = this.occurrenceNeedle();
     if (!needle) return;
-    const from = edges.to;
-    const found = text.indexOf(needle, from);
-    const at = found >= 0 ? found : text.indexOf(needle);
+    const wordSelected = this.wordSelected;
+    const text = this.doc.toString();
+    const taken = new Set(this.selection.ranges.map((item) => rangeEdges(item).from));
+    const whole = wordSelected;
+    const isWord = (char: string | undefined) => char !== undefined && /[\p{L}\p{N}_$]/u.test(char);
+    const accept = (index: number) => !taken.has(index) && (!whole || (!isWord(text[index - 1]) && !isWord(text[index + needle.length])));
+    let at = -1;
+    for (let index = text.indexOf(needle, edges.to); index >= 0; index = text.indexOf(needle, index + 1)) {
+      if (accept(index)) {
+        at = index;
+        break;
+      }
+    }
+    if (at < 0) {
+      for (let index = text.indexOf(needle); index >= 0 && index < edges.from; index = text.indexOf(needle, index + 1)) {
+        if (accept(index)) {
+          at = index;
+          break;
+        }
+      }
+    }
     if (at < 0) return;
     this.setSelection(addRange(this.selection, { anchor: at, head: at + needle.length }));
+    this.wordSelected = wordSelected;
+  }
+
+  private selectAllOccurrences() {
+    if (!this.findBar.hidden && this.query.search) {
+      this.selectMatches();
+      return;
+    }
+    const range = primaryRange(this.selection);
+    let edges = rangeEdges(range);
+    let whole = false;
+    if (edges.from === edges.to) {
+      edges = wordRangeAt(this.doc, range.head);
+      whole = true;
+      if (edges.from === edges.to) return;
+    }
+    const needle = this.doc.slice(edges.from, edges.to);
+    const text = this.doc.toString();
+    const isWord = (char: string | undefined) => char !== undefined && /[\p{L}\p{N}_$]/u.test(char);
+    const ranges: Range[] = [];
+    let primary = 0;
+    for (let index = text.indexOf(needle); index >= 0 && ranges.length < 10_000; index = text.indexOf(needle, index + Math.max(1, needle.length))) {
+      if (whole && (isWord(text[index - 1]) || isWord(text[index + needle.length]))) continue;
+      if (index === edges.from) primary = ranges.length;
+      ranges.push({ anchor: index, head: index + needle.length });
+    }
+    if (ranges.length === 0) return;
+    this.setSelection({ ranges, primary }, { scroll: false });
   }
 
   private applyLineEdits(edits: { from: number; to: number; insert: string }[]) {
     if (this.options.readOnly || edits.length === 0) return;
-    const ordered = [...edits].sort((left, right) => right.from - left.from);
-    this.history.begin();
-    for (const edit of ordered) {
-      this.adjustFolds(edit.from, edit.to, edit.insert);
-      this.history.apply(this.doc, edit.from, edit.to, edit.insert);
-    }
-    this.history.end();
-    this.selection = selectionOf(ordered[ordered.length - 1]?.from ?? 0);
-    this.afterEdit(ordered[ordered.length - 1]?.from ?? 0, "");
-  }
-
-  private duplicate() {
-    const blocks = selectedLines(this.doc, this.selection);
-    this.applyLineEdits(blocks.map((block) => ({ from: this.doc.line(block.end).to, to: this.doc.line(block.end).to, insert: `\n${this.doc.slice(this.doc.line(block.start).from, this.doc.line(block.end).to)}` })));
+    const fine = edits.flatMap((edit) => splitLineEdit(this.doc.slice(edit.from, edit.to), edit));
+    this.commit(fine, mapSelection(this.selection, fine));
   }
 
   private moveLines(direction: -1 | 1) {
+    if (this.options.readOnly) return;
     const blocks = selectedLines(this.doc, this.selection);
     if (direction < 0 && blocks.some((block) => block.start === 1)) return;
     if (direction > 0 && blocks.some((block) => block.end === this.doc.lineCount)) return;
-    const edits = blocks.map((block) => {
+    const changes: Change[] = [];
+    const shifts: { start: number; end: number; delta: number }[] = [];
+    for (const block of blocks) {
+      const first = this.doc.line(block.start);
+      const last = this.doc.line(block.end);
+      const blockText = this.doc.slice(first.from, last.to);
       if (direction < 0) {
         const previous = this.doc.line(block.start - 1);
-        const blockText = this.doc.slice(this.doc.line(block.start).from, this.doc.line(block.end).to);
-        return { from: previous.from, to: this.doc.line(block.end).to, insert: `${blockText}\n${previous.text}` };
+        changes.push({ from: previous.from, to: last.to, insert: `${blockText}\n${previous.text}` });
+        shifts.push({ start: first.from, end: last.to, delta: -(previous.text.length + 1) });
+      } else {
+        const next = this.doc.line(block.end + 1);
+        changes.push({ from: first.from, to: next.to, insert: `${next.text}\n${blockText}` });
+        shifts.push({ start: first.from, end: last.to, delta: next.text.length + 1 });
       }
-      const next = this.doc.line(block.end + 1);
-      const blockText = this.doc.slice(this.doc.line(block.start).from, this.doc.line(block.end).to);
-      return { from: this.doc.line(block.start).from, to: next.to, insert: `${next.text}\n${blockText}` };
-    });
-    this.applyLineEdits(direction > 0 ? edits.reverse() : edits);
+    }
+    const move = (offset: number) => {
+      const shift = shifts.find((item) => offset >= item.start && offset <= item.end + 1);
+      return shift ? offset + shift.delta : offset;
+    };
+    const ranges = this.selection.ranges.map((range) => ({ anchor: move(range.anchor), head: move(range.head) }));
+    const folds = this.folds;
+    this.commit(changes, normalizeSelection(ranges, this.selection.primary));
+    if (folds.length !== this.folds.length) this.applyFoldHeights();
   }
 
-  private shiftIndent(direction: 1 | -1) {
+  private shiftIndent(direction: 1 | -1, lines: boolean) {
+    if (this.options.readOnly) return;
     const unit = indentUnit(this.options.tabSize, this.options.useTabs);
-    const blocks = selectedLines(this.doc, this.selection);
-    const empty = this.selection.ranges.every((range) => rangeEdges(range).from === rangeEdges(range).to);
-    if (empty && direction > 0) {
-      this.insertText(unit);
+    const empty = this.selection.ranges.every((range) => range.anchor === range.head);
+    const singleLine = this.selection.ranges.every((range) => this.doc.lineAt(range.anchor).number === this.doc.lineAt(range.head).number);
+    if (!lines && direction > 0 && (empty || (singleLine && !this.selection.ranges.some((range) => this.coversLine(range))))) {
+      if (empty && this.options.useTabs) {
+        this.insertText("\t");
+        return;
+      }
+      const changes = this.selection.ranges.map((range) => {
+        const edges = rangeEdges(range);
+        const line = this.doc.lineAt(edges.from);
+        const column = columnOf(line.text, edges.from - line.from, this.options.tabSize);
+        const size = this.options.useTabs ? 0 : this.options.tabSize - (column % this.options.tabSize);
+        return { from: edges.from, to: edges.to, insert: this.options.useTabs ? "\t" : " ".repeat(size || this.options.tabSize) };
+      });
+      this.commit(changes, mapSelection(collapseAll(this.selection), changes));
       return;
     }
-    this.applyLineEdits(
-      blocks.map((block) => {
-        const lines = [];
-        for (let number = block.start; number <= block.end; number += 1) {
-          const text = this.doc.line(number).text;
-          lines.push(direction > 0 ? `${unit}${text}` : outdent(text, unit, this.options.tabSize));
+    const blocks = selectedLines(this.doc, this.selection);
+    const changes: Change[] = [];
+    for (const block of blocks) {
+      for (let number = block.start; number <= block.end; number += 1) {
+        const line = this.doc.line(number);
+        if (direction > 0) {
+          if (line.text.trim() || block.start === block.end) changes.push({ from: line.from, to: line.from, insert: unit });
+          continue;
         }
-        return { from: this.doc.line(block.start).from, to: this.doc.line(block.end).to, insert: lines.join("\n") };
-      }),
-    );
+        const next = outdent(line.text, unit, this.options.tabSize);
+        const removed = line.text.length - next.length;
+        if (removed > 0) changes.push({ from: line.from, to: line.from + removed, insert: "" });
+      }
+    }
+    if (changes.length === 0) return;
+    const mapped = this.selection.ranges.map((range) => {
+      const map = (offset: number, isStart: boolean) => {
+        const line = this.doc.lineAt(offset);
+        const atStart = offset === line.from && isStart && range.anchor !== range.head;
+        let shift = 0;
+        for (const change of changes) {
+          if (change.from > offset) break;
+          if (change.from === offset && change.to === offset && atStart) continue;
+          shift += change.insert.length - (Math.min(change.to, offset) - change.from);
+        }
+        return offset + shift;
+      };
+      const edges = rangeEdges(range);
+      const from = map(edges.from, true);
+      const to = map(edges.to, false);
+      return range.anchor <= range.head ? { anchor: from, head: to } : { anchor: to, head: from };
+    });
+    this.commit(changes, normalizeSelection(mapped, this.selection.primary));
+  }
+
+  private coversLine(range: Range): boolean {
+    const edges = rangeEdges(range);
+    const line = this.doc.lineAt(edges.from);
+    return edges.from === line.from && edges.to >= line.to && edges.to > edges.from;
   }
 
   private tryEmmet(): boolean {
     const language = this.options.languageId;
     if (language !== "html" && language !== "css") return false;
+    if (this.selection.ranges.length !== 1) return false;
     const head = primaryRange(this.selection).head;
-    if (rangeEdges(primaryRange(this.selection)).from !== head) return false;
+    if (rangeEdges(primaryRange(this.selection)).from !== head || rangeEdges(primaryRange(this.selection)).to !== head) return false;
     const line = this.doc.lineAt(head);
     const before = this.doc.slice(line.from, head);
     const match = /[^\s]+$/.exec(before);
@@ -1505,10 +2501,7 @@ export class EngineView {
     const expanded = expandEmmet(match[0], language);
     if (!expanded) return false;
     const from = head - match[0].length;
-    this.adjustFolds(from, head, expanded);
-    this.history.apply(this.doc, from, head, expanded);
-    this.selection = selectionOf(from + expanded.length);
-    this.afterEdit(from, expanded);
+    this.commit([{ from, to: head, insert: expanded }], selectionOf(from + expanded.length));
     return true;
   }
 
@@ -1519,21 +2512,28 @@ export class EngineView {
       const range = this.foldRange(line, this.lineTexts());
       if (range) this.folds.push(range);
     }
-    this.resetHeights();
-    this.paint();
+    this.afterFoldChange();
   }
 
   private foldAt(line: number) {
-    if (!this.folds.some((fold) => fold.start === line)) this.toggleFold(line);
+    if (this.folds.some((fold) => fold.start === line)) return;
+    let target = line;
+    while (target >= 1) {
+      const range = this.foldRange(target, this.lineTexts());
+      if (range && range.end >= line) {
+        if (!this.folds.some((fold) => fold.start === target)) this.folds.push(range);
+        this.afterFoldChange();
+        return;
+      }
+      target -= 1;
+      if (line - target > 2000) return;
+    }
   }
 
   private unfoldAt(line: number) {
     const before = this.folds.length;
     this.folds = this.folds.filter((fold) => !(line >= fold.start && line <= fold.end));
-    if (this.folds.length !== before) {
-      this.resetHeights();
-      this.paint();
-    }
+    if (this.folds.length !== before) this.afterFoldChange();
   }
 
   private foldAll() {
@@ -1544,9 +2544,24 @@ export class EngineView {
       if (range) folds.push(range);
     }
     this.folds = folds;
-    this.resetHeights();
-    this.paint();
+    this.afterFoldChange();
   }
+
+  private afterFoldChange() {
+    this.applyFoldHeights();
+    const ranges = this.selection.ranges.map((range) => {
+      const line = this.doc.lineAt(range.head).number;
+      const fold = this.folds.find((item) => line > item.start && line <= item.end);
+      if (!fold) return range;
+      const at = this.doc.line(fold.start).to;
+      return { anchor: at, head: at };
+    });
+    this.selection = normalizeSelection(ranges, this.selection.primary);
+    this.minimapKey = "";
+    this.paint();
+    this.report();
+  }
+
 
   private scheduleLanguage() {
     window.clearTimeout(this.completionTimer);
@@ -1674,20 +2689,18 @@ export class EngineView {
     if (item.type === "snippet") {
       const expanded = expandTemplate(item.insertText || item.label);
       const word = wordAt(text, head, this.behavior().wordPattern);
-      this.adjustFolds(word.from, head, expanded.text);
-      this.history.apply(this.doc, word.from, head, expanded.text);
+      this.history.begin(this.selection, "other");
+      this.snippet = null;
+      this.edit(word.from, head, expanded.text);
       this.snippet = expanded.stops.length > 1 ? { stops: expanded.stops.map((stop) => word.from + stop), index: 0 } : null;
       this.selection = selectionOf(word.from + expanded.cursor);
+      this.history.end(this.selection);
       this.closeCompletions();
       this.afterEdit(word.from, expanded.text);
       return;
     }
     const edit = acceptCompletion(text, head, item);
-    this.adjustFolds(edit.from, edit.to, edit.insert);
-    this.history.apply(this.doc, edit.from, edit.to, edit.insert);
-    this.selection = selectionOf(edit.from + edit.insert.length);
-    this.closeCompletions();
-    this.afterEdit(edit.from, edit.insert);
+    this.commit([edit], selectionOf(edit.from + edit.insert.length));
   }
 
   private closeCompletions() {
@@ -1777,8 +2790,8 @@ export class EngineView {
   }
 
   private async loadHover(event: MouseEvent) {
-    const point = this.pointAt(event);
-    if (!point) return;
+    if (this.drag) return;
+    const point = this.posAtCoords(event.clientX, event.clientY);
     const text = this.doc.toString();
     for (const provider of hoverProvidersFor(this.options.languageId)) {
       const value = await provider.provide({ text, offset: point.offset, languageId: this.options.languageId });
@@ -1808,18 +2821,8 @@ export class EngineView {
 
   applyEdits(edits: { from: number; to: number; insert: string }[]) {
     if (this.options.readOnly || edits.length === 0) return;
-    const ordered = [...edits].sort((left, right) => right.from - left.from);
-    this.history.end();
-    this.snippet = null;
-    this.history.begin();
-    for (const edit of ordered) {
-      this.adjustFolds(edit.from, edit.to, edit.insert);
-      this.history.apply(this.doc, edit.from, edit.to, edit.insert);
-    }
-    this.history.end();
-    const first = ordered[ordered.length - 1];
-    this.selection = selectionOf((first?.from ?? 0) + (first?.insert.length ?? 0));
-    this.afterEdit(first?.from ?? 0, first?.insert ?? "");
+    const changes = edits.map((edit) => ({ from: edit.from, to: edit.to, insert: edit.insert }));
+    this.commit(changes, mapSelection(this.selection, changes));
   }
 
   private buildColorPicker(): { root: HTMLElement; sv: HTMLElement; knob: HTMLElement; hue: HTMLInputElement; alpha: HTMLInputElement; text: HTMLInputElement } {
@@ -1874,12 +2877,13 @@ export class EngineView {
     return { root, sv, knob, hue, alpha, text };
   }
 
-  private colorSwatch(lineFrom: number, color: ParsedColor): HTMLButtonElement {
+  private colorSwatch(color: ParsedColor): HTMLButtonElement {
     const button = document.createElement("button");
     button.type = "button";
+    button.tabIndex = -1;
     button.className = "qe-swatch";
-    button.dataset.colorFrom = String(lineFrom + color.from);
-    button.dataset.colorTo = String(lineFrom + color.to);
+    button.dataset.colorStart = String(color.from);
+    button.dataset.colorEnd = String(color.to);
     button.style.setProperty("--swatch", rgbaCss(color.rgba));
     button.title = "Choose color";
     button.setAttribute("aria-label", "Choose color");
@@ -1887,13 +2891,16 @@ export class EngineView {
   }
 
   private openColor(swatch: HTMLElement) {
-    const from = Number(swatch.dataset.colorFrom);
-    const to = Number(swatch.dataset.colorTo);
+    const row = swatch.closest<HTMLElement>(".qe-row");
+    if (!row) return;
+    const lineFrom = this.doc.line(Number(row.dataset.line)).from;
+    const from = lineFrom + Number(swatch.dataset.colorStart);
+    const to = lineFrom + Number(swatch.dataset.colorEnd);
     const text = this.doc.slice(from, to);
     const parsed = parseColor(text);
     if (!parsed || parsed.end !== text.length || this.options.readOnly) return;
     if (this.colorSession) {
-      this.history.end();
+      this.history.end(this.selection);
       this.colorSession = false;
     }
     this.colorFrom = from;
@@ -1915,7 +2922,7 @@ export class EngineView {
     if (this.colorPicker.hidden && !this.colorSession) return;
     this.colorPicker.hidden = true;
     if (this.colorSession) {
-      this.history.end();
+      this.history.end(this.selection);
       this.colorSession = false;
     }
   }
@@ -1965,12 +2972,10 @@ export class EngineView {
     this.colorApplying = true;
     if (!this.colorSession) {
       this.history.end();
-      this.typedAt = 0;
-      this.history.begin();
+      this.history.begin(this.selection, "other");
       this.colorSession = true;
     }
-    this.adjustFolds(from, to, text);
-    this.history.apply(this.doc, from, to, text);
+    this.edit(from, to, text);
     this.selection = selectionOf(from + text.length);
     this.afterEdit(from, text);
     this.colorApplying = false;
@@ -2003,7 +3008,8 @@ export class EngineView {
 
   private repositionColor() {
     if (this.colorPicker.hidden) return;
-    const swatch = this.windowPane.querySelector(`[data-color-from="${this.colorFrom}"]`);
+    const line = this.doc.lineAt(this.colorFrom);
+    const swatch = this.rows.get(line.number)?.el.querySelector(`[data-color-start="${this.colorFrom - line.from}"]`);
     if (swatch instanceof HTMLElement) this.placeColorPicker(swatch);
   }
 
@@ -2017,20 +3023,28 @@ export class EngineView {
     return lines;
   }
 
-  private canFold(line: number, lines: string[]): boolean {
+  private canFold(line: number): boolean {
     if (this.providedFolds.some((fold) => fold.start === line)) return true;
+    const text = this.doc.line(line).text;
     const markers = this.behavior().folding?.markers;
     if (markers) {
       markers.start.lastIndex = 0;
-      if (markers.start.test(lines[line - 1] ?? "")) return true;
+      if (markers.start.test(text)) return true;
     }
-    if (this.behavior().folding?.offSide === false) return false;
-    return hasNestedLine(lines, line);
+    if (this.behavior().folding?.offSide === false || !text.trim()) return false;
+    const indent = leadingWidth(text, this.options.tabSize);
+    for (let number = line + 1; number <= this.doc.lineCount && number <= line + 500; number += 1) {
+      const next = this.doc.line(number).text;
+      if (!next.trim()) continue;
+      return leadingWidth(next, this.options.tabSize) > indent;
+    }
+    return false;
   }
 
   private foldRange(line: number, lines: string[]): FoldRange | null {
     const provided = this.providedFolds.find((fold) => fold.start === line);
     if (provided) return provided;
+    if (!(lines[line - 1] ?? "").trim()) return null;
     const markers = this.behavior().folding?.markers;
     if (markers) {
       const marked = markerFold(lines, line, markers.start, markers.end);
@@ -2040,12 +3054,6 @@ export class EngineView {
     return foldableLines(lines, line);
   }
 
-  private visibleOffsets(): { from: number; to: number } {
-    const range = viewportFromHeights(this.scroller.scrollTop, this.scroller.clientHeight || this.lineHeight(), this.heights, 0);
-    const fromLine = Math.min(Math.max(range.from, 1), this.doc.lineCount);
-    const toLine = Math.min(Math.max(range.to, 1), this.doc.lineCount);
-    return { from: this.doc.line(fromLine).from, to: this.doc.line(toLine).to };
-  }
 
   private showHover(text: string, event: MouseEvent) {
     this.hover.hidden = false;
@@ -2065,141 +3073,6 @@ export class EngineView {
     this.findCount.textContent = `${index >= 0 ? index + 1 : 0} of ${matches.length}`;
   }
 
-  private prepareBrackets(): (index: number) => boolean {
-    const tokenizer = this.tokenizer();
-    this.bracketDepth = new Map();
-    if (!tokenizer) return () => false;
-    const skip = new Uint8Array(this.doc.length);
-    const opens = new Map<string, string>();
-    const closes = new Set<string>();
-    for (const [open, close] of this.behavior().brackets ?? [
-      ["(", ")"],
-      ["[", "]"],
-      ["{", "}"],
-    ]) {
-      if ("([{".includes(open) && ")]}".includes(close)) {
-        opens.set(open, close);
-        closes.add(close);
-      }
-    }
-    let state = startTokenState(tokenizer);
-    const stack: number[] = [];
-    for (let number = 1; number <= this.doc.lineCount; number += 1) {
-      const line = this.doc.line(number);
-      const colored = tokenizeLine(tokenizer, state, line.text);
-      state = colored.state;
-      this.states[number] = copyTokenState(tokenizer, colored.state);
-      for (const span of colored.spans) {
-        const ignored = span.type === "string" || span.type === "comment";
-        for (let index = span.from; index < span.to; index += 1) {
-          const absolute = line.from + index;
-          if (ignored) {
-            skip[absolute] = 1;
-            continue;
-          }
-          const char = line.text[index] ?? "";
-          if (opens.has(char)) {
-            this.bracketDepth.set(absolute, stack.length % 4);
-            stack.push(stack.length);
-          } else if (closes.has(char) && stack.length > 0) {
-            stack.pop();
-            this.bracketDepth.set(absolute, stack.length % 4);
-          }
-        }
-      }
-    }
-    this.skipBrackets = skip;
-    return (index) => skip[index] === 1;
-  }
-
-  private shiftStructure(from: number): boolean {
-    const skip = this.skipBrackets;
-    if (!skip) return false;
-    const delta = this.doc.length - skip.length;
-    if (delta === 0) return true;
-    if (delta > 64 || delta < -64) return false;
-    const next = new Uint8Array(this.doc.length);
-    const head = Math.max(0, Math.min(from, skip.length));
-    next.set(skip.subarray(0, head));
-    if (delta > 0) {
-      const tail = skip.subarray(Math.min(from, skip.length));
-      if (from + delta + tail.length > next.length) return false;
-      next.set(tail, from + delta);
-    } else {
-      const tail = skip.subarray(Math.min(skip.length, from - delta));
-      if (from + tail.length > next.length) return false;
-      next.set(tail, from);
-    }
-    this.skipBrackets = next;
-    const depths = new Map<number, number>();
-    for (const [offset, depth] of this.bracketDepth) depths.set(offset >= from ? offset + delta : offset, depth);
-    this.bracketDepth = depths;
-    return true;
-  }
-
-  private paintTouched(lineNumber: number, offset: number): boolean {
-    if (!this.findBar.hidden && this.query.search) return false;
-    const tokenizer = this.tokenizer();
-    const line = this.doc.line(lineNumber);
-    if (tokenizer) {
-      const colored = tokenizeLine(tokenizer, this.stateBefore(lineNumber, tokenizer), line.text);
-      const previous = this.states[lineNumber];
-      if (previous && !sameTokenState(previous, colored.state)) return false;
-      const column = offset - line.from;
-      if (colored.spans.some((span) => (span.type === "string" || span.type === "comment") && column >= span.from && column < span.to)) return false;
-    }
-    const text = this.doc.toString();
-    const head = primaryRange(this.selection).head;
-    const bracket = this.skipBrackets && this.skipBrackets.length === text.length ? matchBracket(text, head, (index) => this.skipBrackets?.[index] === 1) : null;
-    const lines = new Set<number>([lineNumber, ...this.markedLines]);
-    if (bracket) {
-      lines.add(this.doc.lineAt(bracket.from).number);
-      lines.add(this.doc.lineAt(bracket.to).number);
-    }
-    const reported = diagnosticsFromReport(this.doc, this.options.diagnostics);
-    const syntax = this.options.languageId === "json" ? jsonDiagnostics(text) : [];
-    const marks = mergeDiagnostics(reported, [...syntax, ...this.localDiagnostics]);
-    if (bracket) {
-      marks.push({ from: bracket.from, to: bracket.from + 1, message: "", severity: "hint" });
-      marks.push({ from: bracket.to, to: bracket.to + 1, message: "", severity: "hint" });
-    }
-    const source = this.lineCache();
-    for (const number of lines) {
-      const present = this.windowPane.querySelector(`[data-line="${number}"]`);
-      if (!present) {
-        if (number === lineNumber) return false;
-        continue;
-      }
-      this.patchRow(number, marks, source);
-    }
-    this.markedLines = bracket ? [this.doc.lineAt(bracket.from).number, this.doc.lineAt(bracket.to).number] : [];
-    this.placeCaret();
-    this.measure();
-    return true;
-  }
-
-  private patchRow(number: number, marks: Diagnostic[], lines: string[]): boolean {
-    const current = this.windowPane.querySelector(`[data-line="${number}"]`);
-    if (!(current instanceof HTMLElement)) return false;
-    const tokenizer = this.tokenizer();
-    const line = this.doc.line(number);
-    const before = tokenizer ? this.stateBefore(number, tokenizer) : {};
-    const cssLine = cssLanguage(this.options.languageId) || before.mode === "style" || before.mode === "styleAttr";
-    let spans: TokenSpan[] = [];
-    if (tokenizer) {
-      const colored = tokenizeLine(tokenizer, before, line.text);
-      spans = colored.spans;
-      this.states[number] = copyTokenState(tokenizer, colored.state);
-    }
-    current.replaceWith(this.renderRow(line, spans, marks, this.canFold(number, lines), cssLine));
-    return true;
-  }
-
-  private lineCache(): string[] {
-    const lines: string[] = [];
-    for (let number = 1; number <= this.doc.lineCount; number += 1) lines.push(this.doc.line(number).text);
-    return lines;
-  }
 
   private rectPad(edges: { from: number; to: number }, text: string): string {
     if (!this.rectangular || edges.from !== edges.to || text.includes("\n")) return "";
@@ -2249,14 +3122,16 @@ export class EngineView {
       const formatted = await this.handlers.formatLine(before, previous);
       const current = this.doc.line(target.number);
       if (formatted == null || formatted === current.text || current.text !== before) return;
+      const change = commonEdit(current.text, formatted);
+      const absolute = { from: current.from + change.from, to: current.from + change.to, insert: change.insert };
       this.history.end();
-      this.typedAt = 0;
-      this.history.begin();
-      this.history.apply(this.doc, current.from, current.to, formatted);
-      this.history.end();
-      this.states.splice(current.number);
+      this.history.begin(this.selection, "other");
+      this.edit(absolute.from, absolute.to, absolute.insert);
+      this.selection = mapSelection(this.selection, [absolute]);
+      this.history.end(this.selection);
       this.paint();
       this.handlers.onChange(this.doc.toString());
+      this.report();
     } finally {
       this.formatting = false;
     }
@@ -2358,33 +3233,33 @@ const ICONS: Record<string, string> = {
 };
 
 const DARK_TOKENS: Record<string, string> = {
-  keyword: "#c678dd",
-  string: "#98c379",
-  number: "#d19a66",
-  comment: "#5c6370",
-  function: "#61afef",
-  type: "#e5c07b",
-  operator: "#56b6c2",
-  attribute: "#e06c75",
-  variable: "#abb2bf",
-  punctuation: "#abb2bf",
-  atom: "#d19a66",
-  caret: "#528bff",
+  keyword: "#b79bff",
+  string: "#9fd49a",
+  number: "#f2a97a",
+  comment: "#646882",
+  function: "#86b3ff",
+  type: "#f0cb84",
+  operator: "#7fd3df",
+  attribute: "#f28f99",
+  variable: "#c3c6d4",
+  punctuation: "#8c90a5",
+  atom: "#f2a97a",
+  caret: "#9a8cff",
 };
 
 const LIGHT_TOKENS: Record<string, string> = {
-  keyword: "#a626a4",
-  string: "#50a14f",
-  number: "#986801",
-  comment: "#a0a1a7",
-  function: "#4078f2",
-  type: "#c18401",
-  operator: "#0184bc",
-  attribute: "#e45649",
-  variable: "#383a42",
-  punctuation: "#383a42",
-  atom: "#986801",
-  caret: "#4078f2",
+  keyword: "#7f3fd0",
+  string: "#2c8040",
+  number: "#b4550f",
+  comment: "#9294a5",
+  function: "#2d5fd3",
+  type: "#9a630b",
+  operator: "#0c7a89",
+  attribute: "#c23a52",
+  variable: "#2b2d38",
+  punctuation: "#6e7182",
+  atom: "#b4550f",
+  caret: "#5a4fe0",
 };
 
 function completionTrigger(text: string, from: number, triggers: string[] | undefined): string | null {
@@ -2417,13 +3292,6 @@ function sameFolds(left: Fold[], right: Fold[]): boolean {
 
 function sameTokens(left: { from: number; to: number; type: string }[], right: { from: number; to: number; type: string }[]): boolean {
   return left.length === right.length && left.every((item, index) => item.from === right[index]?.from && item.to === right[index]?.to && item.type === right[index]?.type);
-}
-
-function sameTokenState(left: TokenState, right: TokenState): boolean {
-  const leftKeys = Object.keys(left);
-  const rightKeys = Object.keys(right);
-  if (leftKeys.length !== rightKeys.length) return false;
-  return leftKeys.every((key) => left[key] === right[key]);
 }
 
 function diagnosticTitle(diagnostic: Diagnostic): string {
@@ -2495,48 +3363,6 @@ function outdent(text: string, unit: string, tabSize: number): string {
   return text.replace(new RegExp(`^ {1,${tabSize}}`), "");
 }
 
-function gutterWidth(): number {
-  return 72;
-}
-
-let canvas: HTMLCanvasElement | null = null;
-
-function measureWidth(text: string, font: string): number {
-  canvas ??= document.createElement("canvas");
-  const context = canvas.getContext("2d");
-  if (!context) return text.length * 8;
-  context.font = font;
-  return context.measureText(text).width;
-}
-
-function offsetFromX(text: string, x: number, font: string, tabSize: number): number {
-  let cursor = 0;
-  let previous = 0;
-  while (cursor < text.length) {
-    const next = text.charCodeAt(cursor) >= 0xd800 && text.charCodeAt(cursor) <= 0xdbff ? cursor + 2 : cursor + 1;
-    const width = measureWidth(expandTabs(text.slice(0, next), tabSize), font);
-    if (previous + (width - previous) / 2 > x) return cursor;
-    previous = width;
-    cursor = next;
-  }
-  return text.length;
-}
-
-function expandTabs(text: string, tabSize: number): string {
-  let out = "";
-  let column = 0;
-  for (const char of text) {
-    if (char === "\t") {
-      const size = tabSize - (column % tabSize);
-      out += " ".repeat(size);
-      column += size;
-    } else {
-      out += char;
-      column += 1;
-    }
-  }
-  return out;
-}
 
 function completionItems(result: unknown): { label?: string; insertText?: string; detail?: string; textEdit?: { newText?: string } }[] {
   if (Array.isArray(result)) return result as { label?: string }[];
@@ -2613,4 +3439,111 @@ function expandEmmet(abbreviation: string, languageId: string): string | null {
   } catch {
     return null;
   }
+}
+
+
+function mergeChanges(changes: Change[]): Change[] {
+  const sorted = [...changes].sort((left, right) => left.from - right.from || left.to - right.to);
+  const merged: Change[] = [];
+  for (const change of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && change.from < last.to) {
+      last.to = Math.max(last.to, change.to);
+      last.insert += change.insert;
+      continue;
+    }
+    if (last && change.from === last.to && change.from === change.to && last.from === last.to) {
+      last.insert += change.insert;
+      continue;
+    }
+    merged.push({ ...change });
+  }
+  return merged;
+}
+
+function collapseAll(selection: Selection): Selection {
+  return { ranges: selection.ranges.map((range) => ({ anchor: range.head, head: range.head })), primary: selection.primary };
+}
+
+function rangeTuple(range: Range): [number, number] {
+  return [range.anchor, range.head];
+}
+
+function splitLineEdit(removed: string, edit: Change): Change[] {
+  const before = removed.split("\n");
+  const after = edit.insert.split("\n");
+  if (before.length !== after.length) return [edit];
+  const changes: Change[] = [];
+  let offset = edit.from;
+  before.forEach((line, index) => {
+    const next = after[index] ?? "";
+    if (line !== next) {
+      const diff = commonEdit(line, next);
+      changes.push({ from: offset + diff.from, to: offset + diff.to, insert: diff.insert });
+    }
+    offset += line.length + 1;
+  });
+  return changes;
+}
+
+function bracketDepths(
+  text: string,
+  spans: TokenSpan[],
+  start: number,
+  brackets: { opens: Set<string>; closes: Set<string> },
+): { depths: Map<number, number>; end: number } {
+  const depths = new Map<number, number>();
+  let depth = start;
+  const ignored = new Uint8Array(text.length);
+  for (const span of spans) {
+    if (span.type === "string" || span.type === "comment") ignored.fill(1, span.from, span.to);
+  }
+  for (let index = 0; index < text.length; index += 1) {
+    if (ignored[index]) continue;
+    const char = text[index] ?? "";
+    if (brackets.opens.has(char)) {
+      depths.set(index, depth % 4);
+      depth += 1;
+    } else if (brackets.closes.has(char) && depth > 0) {
+      depth -= 1;
+      depths.set(index, depth % 4);
+    }
+  }
+  return { depths, end: depth };
+}
+
+function stateKey(state: TokenState): string {
+  try {
+    return JSON.stringify(state);
+  } catch {
+    return String(Math.random());
+  }
+}
+
+function matchesIn(matches: { from: number; to: number }[], from: number, to: number): { from: number; to: number }[] {
+  if (matches.length === 0) return [];
+  let low = 0;
+  let high = matches.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if ((matches[mid]?.to ?? 0) < from) low = mid + 1;
+    else high = mid;
+  }
+  const found: { from: number; to: number }[] = [];
+  for (let index = low; index < matches.length; index += 1) {
+    const match = matches[index];
+    if (!match || match.from > to) break;
+    found.push(match);
+  }
+  return found;
+}
+
+function leadingWidth(text: string, tabSize: number): number {
+  let width = 0;
+  for (const char of text) {
+    if (char === " ") width += 1;
+    else if (char === "\t") width += tabSize - (width % tabSize);
+    else break;
+  }
+  return width;
 }

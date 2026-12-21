@@ -115,7 +115,7 @@
     margin: 0;
     padding: 0 4px;
     border: 1px solid var(--accent);
-    border-radius: 3px;
+    border-radius: var(--radius-sm);
     background: var(--bg);
     color: var(--text);
     font: inherit;

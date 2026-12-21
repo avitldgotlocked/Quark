@@ -32,8 +32,8 @@
     background: var(--panel);
     color: var(--text);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-pop);
   }
 
   p {
@@ -43,7 +43,7 @@
 
   button {
     border: 0;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     cursor: pointer;
   }
 

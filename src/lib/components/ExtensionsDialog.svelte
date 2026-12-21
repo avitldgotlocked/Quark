@@ -109,7 +109,7 @@
           {/if}
           {#if selected.logs.length > 0}
             <h4>Log</h4>
-            <pre class="log">{selected.logs.join("\n")}</pre>
+            <pre class="log" data-selectable>{selected.logs.join("\n")}</pre>
           {/if}
           {#if selected.keybindings.length > 0}
             <h4>Keybindings</h4>

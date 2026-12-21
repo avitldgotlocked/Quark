@@ -215,18 +215,18 @@
     position: sticky;
     top: 0;
     z-index: 1;
-    padding: 8px;
+    padding: 2px 0 8px;
     background: var(--panel);
   }
 
   .market-search input {
     width: 100%;
     box-sizing: border-box;
-    height: 26px;
+    height: 30px;
     margin: 0;
-    padding: 0 8px;
-    border: 1px solid var(--scrollbar-thumb);
-    border-radius: 4px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
     background: var(--bg);
     color: var(--text);
     font: inherit;
@@ -240,6 +240,7 @@
 
   .market-search input:focus {
     border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
   }
 
   .market-search input::-webkit-search-decoration,
@@ -265,8 +266,8 @@
     background: transparent;
     color: inherit;
     border: 0;
-    border-radius: 0;
-    padding: 8px 12px;
+    border-radius: var(--radius);
+    padding: 8px;
     cursor: pointer;
   }
 
@@ -292,7 +293,7 @@
     width: 32px;
     height: 32px;
     flex: none;
-    border-radius: 6px;
+    border-radius: var(--radius);
     object-fit: cover;
     background: var(--bg);
   }
@@ -362,7 +363,7 @@
     display: block;
     width: calc(100% - 24px);
     margin: 8px 12px;
-    border-radius: 8px;
+    border-radius: var(--radius-lg);
   }
 
   .market-error {

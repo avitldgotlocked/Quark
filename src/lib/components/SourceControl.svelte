@@ -236,7 +236,7 @@
       </ul>
     {/if}
     {#if output}
-      <pre class="git-output">{output}</pre>
+      <pre class="git-output" data-selectable>{output}</pre>
     {/if}
     <div class="stash-row">
       <button type="button" class="text-button" onclick={onStash}><Archive size={14} /> Stash</button>
@@ -313,7 +313,7 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding: 8px 8px 12px;
+    padding: 2px 0 12px;
     color: var(--fg);
   }
 
@@ -353,7 +353,7 @@
     border: 1px solid var(--border);
     background: var(--bg);
     color: var(--fg);
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
   }
 
   .branch-current {
@@ -394,13 +394,14 @@
     max-height: 180px;
     overflow: auto;
     padding: 4px;
-    background: var(--panel);
+    background: var(--raised);
+    box-shadow: var(--shadow-pop);
   }
 
   .branch-item {
     display: flex;
     align-items: center;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
   }
 
   .branch-item.active {
@@ -436,8 +437,9 @@
   .text-button:focus-visible,
   .side-button:focus-visible,
   .icon-button:focus-visible {
-    outline: 1px solid var(--accent);
-    outline-offset: -1px;
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
   }
 
   .icon-button,
@@ -448,7 +450,7 @@
     height: 24px;
     padding: 0;
     border: 0;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--muted);
     cursor: pointer;
@@ -466,7 +468,7 @@
     gap: 8px;
     padding: 6px 8px;
     border: 1px solid var(--border);
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     background: var(--bg);
   }
 
@@ -487,7 +489,7 @@
     height: 24px;
     padding: 0 8px;
     border: 1px solid var(--border);
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text);
     cursor: pointer;
@@ -533,7 +535,7 @@
     height: 22px;
     padding: 0 6px;
     border: 1px solid var(--border);
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text);
     font-size: 11px;
@@ -567,13 +569,14 @@
   }
 
   .commit:not(:disabled) {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 18%, var(--panel));
-    color: var(--text);
+    border-color: transparent;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 600;
   }
 
   .commit:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--accent) 28%, var(--panel));
+    background: color-mix(in srgb, var(--accent) 86%, var(--text));
   }
 
   .commit:disabled {
@@ -611,7 +614,7 @@
     color: var(--fg);
     background: var(--bg);
     border: 1px solid var(--border);
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     font-size: 12px;
   }
 
@@ -619,10 +622,8 @@
     display: flex;
     justify-content: space-between;
     margin: 6px 4px 0;
-    font-size: 11px;
-    font-weight: 650;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
+    font-size: 12px;
+    font-weight: 600;
     color: var(--muted);
   }
 
@@ -630,7 +631,7 @@
     display: flex;
     align-items: center;
     min-width: 0;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
   }
 
   .scm-row:hover,

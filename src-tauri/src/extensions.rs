@@ -8,6 +8,7 @@ use zip::ZipArchive;
 
 const PACKAGE_LIMIT: u64 = 32_000_000;
 const PACKAGE_FILES: usize = 4_000;
+const UNPACKED_LIMIT: u64 = 128_000_000;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,6 +128,10 @@ impl ExtensionStore {
             return Err("extension package must be a .zip file".to_string());
         }
         let bytes = fs::read(source).map_err(|err| err.to_string())?;
+        self.install_package_bytes(bytes)
+    }
+
+    pub fn install_package_bytes(&self, bytes: Vec<u8>) -> Result<String, String> {
         if bytes.len() as u64 > PACKAGE_LIMIT {
             return Err("extension package is too large".to_string());
         }
@@ -175,7 +180,29 @@ impl ExtensionStore {
         }
         fs::create_dir_all(&staging).map_err(|err| err.to_string())?;
         let prefix = manifest_entry.1.as_deref().map(|folder| format!("{folder}/")).unwrap_or_default();
-        for (index, name) in &names {
+        let result = self.unpack(&mut archive, &names, &prefix, &staging);
+        if let Err(error) = result {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        let stamp = json!({ "sha256": hash, "version": version });
+        fs::write(staging.join(".quark-install.json"), serde_json::to_string(&stamp).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
+        if destination.exists() {
+            fs::remove_dir_all(&destination).map_err(|err| err.to_string())?;
+        }
+        fs::rename(&staging, &destination).map_err(|err| err.to_string())?;
+        Ok(id.to_string())
+    }
+
+    fn unpack(
+        &self,
+        archive: &mut ZipArchive<Cursor<Vec<u8>>>,
+        names: &[(usize, String)],
+        prefix: &str,
+        staging: &Path,
+    ) -> Result<(), String> {
+        let mut unpacked = 0u64;
+        for (index, name) in names {
             let relative = name.strip_prefix(&prefix).unwrap_or(name);
             if relative.is_empty() {
                 continue;
@@ -185,21 +212,19 @@ impl ExtensionStore {
                 fs::create_dir_all(parent).map_err(|err| err.to_string())?;
             }
             let entry = archive.by_index(*index).map_err(|err| err.to_string())?;
-            if entry.size() > PACKAGE_LIMIT {
-                let _ = fs::remove_dir_all(&staging);
+            let remaining = UNPACKED_LIMIT.saturating_sub(unpacked);
+            if entry.size() > PACKAGE_LIMIT || entry.size() > remaining {
                 return Err("extension package is too large".to_string());
             }
             let mut output = File::create(&target).map_err(|err| err.to_string())?;
-            let mut limited = entry.take(PACKAGE_LIMIT);
-            std::io::copy(&mut limited, &mut output).map_err(|err| err.to_string())?;
+            let mut limited = entry.take(remaining.min(PACKAGE_LIMIT) + 1);
+            let written = std::io::copy(&mut limited, &mut output).map_err(|err| err.to_string())?;
+            unpacked += written;
+            if written > PACKAGE_LIMIT || unpacked > UNPACKED_LIMIT {
+                return Err("extension package is too large".to_string());
+            }
         }
-        let stamp = json!({ "sha256": hash, "version": version });
-        fs::write(staging.join(".quark-install.json"), serde_json::to_string(&stamp).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
-        if destination.exists() {
-            fs::remove_dir_all(&destination).map_err(|err| err.to_string())?;
-        }
-        fs::rename(&staging, &destination).map_err(|err| err.to_string())?;
-        Ok(id.to_string())
+        Ok(())
     }
 
     fn destination(&self, id: &str) -> Result<PathBuf, String> {
@@ -344,6 +369,9 @@ fn copy_dir(source: &Path, destination: &Path) -> Result<(), String> {
     for entry in fs::read_dir(source).map_err(|err| err.to_string())? {
         let entry = entry.map_err(|err| err.to_string())?;
         let target = destination.join(entry.file_name());
+        if entry.file_type().map(|kind| kind.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         if entry.path().is_dir() {
             copy_dir(&entry.path(), &target)?;
         } else {

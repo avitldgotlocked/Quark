@@ -90,7 +90,8 @@ fn accept_loop(listener: TcpListener, root: PathBuf, generation: Arc<AtomicU64>,
                 let root = root.clone();
                 let generation = Arc::clone(&generation);
                 let stop = Arc::clone(&stop);
-                thread::spawn(move || handle_client(stream, root, generation, stop));
+                let port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
+                thread::spawn(move || handle_client(stream, root, generation, stop, port));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -100,7 +101,7 @@ fn accept_loop(listener: TcpListener, root: PathBuf, generation: Arc<AtomicU64>,
     }
 }
 
-fn handle_client(mut stream: TcpStream, root: PathBuf, generation: Arc<AtomicU64>, stop: Arc<AtomicBool>) {
+fn handle_client(mut stream: TcpStream, root: PathBuf, generation: Arc<AtomicU64>, stop: Arc<AtomicBool>, port: u16) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Some(request) = read_request(&mut stream) else {
@@ -109,6 +110,10 @@ fn handle_client(mut stream: TcpStream, root: PathBuf, generation: Arc<AtomicU64
     let mut parts = request.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
+    if !host_allowed(&request, port) {
+        let _ = write_bytes(&mut stream, 421, "Misdirected Request", "text/plain; charset=utf-8", b"Unknown host", method == "HEAD");
+        return;
+    }
     if method != "GET" && method != "HEAD" {
         let _ = write_bytes(&mut stream, 405, "Method Not Allowed", "text/plain; charset=utf-8", b"Method not allowed", true);
         return;
@@ -154,6 +159,18 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
             Err(_) => return None,
         }
     }
+}
+
+fn host_allowed(request: &str, port: u16) -> bool {
+    let Some(host) = request.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim().eq_ignore_ascii_case("host").then(|| value.trim().to_ascii_lowercase())
+    }) else {
+        return false;
+    };
+    ["127.0.0.1", "localhost", "[::1]"]
+        .iter()
+        .any(|name| host == *name || host == format!("{name}:{port}"))
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
@@ -419,4 +436,20 @@ fn write_file(stream: &mut TcpStream, mime: &str, path: &Path, head: bool) -> st
         std::io::copy(&mut file, stream)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_header_must_be_local() {
+        let request = |host: &str| format!("GET / HTTP/1.1\r\nHost: {host}\r\nAccept: */*");
+        assert!(host_allowed(&request("127.0.0.1:5500"), 5500));
+        assert!(host_allowed(&request("localhost:5500"), 5500));
+        assert!(host_allowed(&request("LOCALHOST:5500"), 5500));
+        assert!(!host_allowed(&request("evil.example:5500"), 5500));
+        assert!(!host_allowed(&request("127.0.0.1:5501"), 5500));
+        assert!(!host_allowed("GET / HTTP/1.1\r\nAccept: */*", 5500));
+    }
 }

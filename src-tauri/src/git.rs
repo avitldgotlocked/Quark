@@ -134,6 +134,9 @@ pub fn diff(workspace: &Workspace, path: &Path) -> Result<String, String> {
     if !text.trim().is_empty() {
         return Ok(text);
     }
+    if std::fs::metadata(&resolved).map(|meta| meta.len()).unwrap_or(0) > 2_000_000 {
+        return Ok(format!("--- /dev/null\n+++ {}\n(file is too large to show)\n", relative.display()));
+    }
     let body = fs_read(&resolved);
     if body.is_empty() {
         return Ok(String::new());
@@ -330,7 +333,7 @@ pub fn create_branch(workspace: &Workspace, name: &str) -> Result<(), String> {
     if !allowed_branch(name) {
         return Err("branch name is not allowed".to_string());
     }
-    let output = git_output(workspace, &["checkout", "-b", name])?;
+    let output = git_output(workspace, &["switch", "-c", name])?;
     if output.status.success() {
         Ok(())
     } else {
@@ -395,7 +398,7 @@ pub fn checkout(workspace: &Workspace, name: &str) -> Result<(), String> {
     if !allowed_branch(name) {
         return Err("branch name is not allowed".to_string());
     }
-    let output = git_output(workspace, &["checkout", name])?;
+    let output = git_output(workspace, &["switch", name])?;
     if output.status.success() {
         Ok(())
     } else {
@@ -587,9 +590,9 @@ fn apply_basic_auth(command: &mut Command, workspace: &Workspace, login: &GitLog
     if username.contains(['\n', '\r']) || login.secret.contains(['\n', '\r']) {
         return Err("The username or password is not allowed.".to_string());
     }
-    if origin_host(workspace)?.is_none() {
+    let Some((protocol, host)) = origin_host(workspace)? else {
         return Err("This remote uses SSH. A password cannot sign in to it. Use an HTTPS remote, or set up an SSH key.".to_string());
-    }
+    };
     command.arg("-c").arg("credential.helper=");
     let token = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{}", login.secret));
     let header = format!("Authorization: Basic {token}");
@@ -597,7 +600,7 @@ fn apply_basic_auth(command: &mut Command, workspace: &Workspace, login: &GitLog
         .env("GIT_CONFIG_COUNT", "2")
         .env("GIT_CONFIG_KEY_0", "credential.helper")
         .env("GIT_CONFIG_VALUE_0", "")
-        .env("GIT_CONFIG_KEY_1", "http.extraHeader")
+        .env("GIT_CONFIG_KEY_1", format!("http.{protocol}://{host}/.extraHeader"))
         .env("GIT_CONFIG_VALUE_1", header);
     Ok(())
 }
@@ -672,7 +675,7 @@ fn https_remote(url: &str) -> Option<(&str, &str)> {
         return None;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.split('@').next_back().unwrap_or("").split(':').next().unwrap_or("");
+    let host = host.split('@').next_back().unwrap_or("");
     if host.is_empty() {
         None
     } else {

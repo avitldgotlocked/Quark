@@ -7,12 +7,12 @@
     <title>Quark</title>
     <style>
       html {
-        background: var(--bg, #282c34);
+        background: var(--panel, #141519);
         color-scheme: dark;
       }
       body {
         margin: 0;
-        background: var(--bg, #282c34);
+        background: var(--panel, #141519);
         color-scheme: inherit;
       }
     </style>
@@ -20,7 +20,7 @@
       try {
         var saved = JSON.parse(localStorage.getItem("quark.settings") || "null");
         if (saved && saved.theme === "light") {
-          document.documentElement.style.setProperty("--bg", "#ffffff");
+          document.documentElement.style.setProperty("--panel", "#f1f1f5");
           document.documentElement.style.colorScheme = "light";
         }
       } catch (e) {}

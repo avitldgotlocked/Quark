@@ -59,9 +59,9 @@
   }
 </script>
 
-<div class="backdrop" role="presentation" onclick={onClose}>
+<div class="backdrop top" role="presentation" onclick={onClose}>
   <div
-    class="dialog"
+    class="dialog palette"
     role="dialog"
     tabindex="-1"
     aria-labelledby="palette-title"
@@ -91,7 +91,7 @@
         </button>
       {/each}
       {#if filtered.length === 0}
-        <p>No matches.</p>
+        <p class="no-results">No commands match “{query}”.</p>
       {/if}
     </div>
   </div>

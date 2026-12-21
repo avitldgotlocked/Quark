@@ -82,7 +82,7 @@ pub struct DirEntry {
     pub is_dir: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Workspace {
     root: Option<PathBuf>,
     extra_files: Vec<PathBuf>,
@@ -200,7 +200,7 @@ impl Workspace {
 
     pub fn rename_path(&self, from: &Path, to: &Path) -> Result<String, String> {
         let root = self.root()?.to_path_buf();
-        let source = resolve_in_workspace(&root, from)?;
+        let source = resolve_entry_in_workspace(&root, from)?;
         let target = resolve_in_workspace(&root, to)?;
         if source == root {
             return Err("cannot rename the workspace root".to_string());
@@ -228,11 +228,16 @@ impl Workspace {
 
     pub fn delete_path(&self, path: &Path) -> Result<(), String> {
         let root = self.root()?.to_path_buf();
-        let resolved = resolve_in_workspace(&root, path)?;
+        let resolved = resolve_entry_in_workspace(&root, path)?;
         if resolved == root {
             return Err("cannot delete the workspace root".to_string());
         }
-        if resolved.is_dir() {
+        let metadata = fs::symlink_metadata(&resolved).map_err(|err| err.to_string())?;
+        if metadata.file_type().is_symlink() {
+            fs::remove_file(&resolved)
+                .or_else(|_| fs::remove_dir(&resolved))
+                .map_err(|err| err.to_string())
+        } else if metadata.is_dir() {
             fs::remove_dir_all(&resolved).map_err(|err| err.to_string())
         } else {
             fs::remove_file(&resolved).map_err(|err| err.to_string())
@@ -400,11 +405,11 @@ impl Workspace {
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
+    let fold = cfg!(any(windows, target_os = "macos"));
     let normalize = |path: &Path| {
-        path.to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_lowercase()
+        let text = path.to_string_lossy().replace('\\', "/");
+        let text = text.trim_end_matches('/');
+        if fold { text.to_lowercase() } else { text.to_string() }
     };
     normalize(left) == normalize(right)
 }
@@ -415,6 +420,31 @@ fn read_limited(path: &Path) -> Result<String, String> {
         return Err("File is larger than 8 MB".to_string());
     }
     fs::read_to_string(path).map_err(|err| err.to_string())
+}
+
+pub fn resolve_entry_in_workspace(root: &Path, requested: &Path) -> Result<PathBuf, String> {
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let is_link = fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink());
+    if !is_link {
+        return resolve_in_workspace(root, requested);
+    }
+    let root_canon = root.canonicalize().map_err(|err| err.to_string())?;
+    let name = candidate
+        .file_name()
+        .ok_or_else(|| "path has no file name".to_string())?;
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| "path has no parent".to_string())?
+        .canonicalize()
+        .map_err(|err| err.to_string())?;
+    if !parent.starts_with(&root_canon) {
+        return Err("path is outside the workspace".to_string());
+    }
+    Ok(strip_verbatim(parent.join(name)))
 }
 
 pub fn resolve_in_workspace(root: &Path, requested: &Path) -> Result<PathBuf, String> {
@@ -471,6 +501,8 @@ fn compile_matcher(query: &str, options: MatchOptions) -> Result<TextMatcher, St
     };
     let regex = regex::RegexBuilder::new(&pattern)
         .case_insensitive(!options.case_sensitive)
+        .multi_line(true)
+        .crlf(true)
         .size_limit(1 << 20)
         .build()
         .map_err(|err| err.to_string())?;
@@ -539,7 +571,7 @@ fn collect_text_files(root: &Path, dir: &Path) -> Vec<PathBuf> {
             continue;
         }
         if canonical.is_dir() {
-            if SKIPPED_DIRS.contains(&name.as_str()) {
+            if SKIPPED_DIRS.contains(&name.as_str()) || is_symlink(&entry) {
                 continue;
             }
             files.extend(collect_text_files(root, &canonical));
@@ -556,6 +588,10 @@ fn collect_text_files(root: &Path, dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn is_symlink(entry: &fs::DirEntry) -> bool {
+    entry.file_type().map(|kind| kind.is_symlink()).unwrap_or(true)
+}
+
 fn directory_has_html(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -564,7 +600,7 @@ fn directory_has_html(dir: &Path) -> bool {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if entry.path().is_dir() {
-            if SKIPPED_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip)) {
+            if SKIPPED_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip)) || is_symlink(&entry) {
                 continue;
             }
             if directory_has_html(&entry.path()) {
@@ -603,7 +639,7 @@ fn collect_relative(root: &Path, dir: &Path, files: &mut Vec<String>) {
             continue;
         }
         if canonical.is_dir() {
-            if SKIPPED_DIRS.contains(&name.as_str()) {
+            if SKIPPED_DIRS.contains(&name.as_str()) || is_symlink(&entry) {
                 continue;
             }
             collect_relative(root, &canonical, files);
@@ -667,6 +703,9 @@ fn copy_tree(root: &Path, source: &Path, destination: &Path) -> Result<(), Strin
         fs::create_dir(destination).map_err(|err| err.to_string())?;
         for entry in fs::read_dir(&source).map_err(|err| err.to_string())? {
             let entry = entry.map_err(|err| err.to_string())?;
+            if is_symlink(&entry) && entry.path().is_dir() {
+                continue;
+            }
             copy_tree(root, &entry.path(), &destination.join(entry.file_name()))?;
         }
         Ok(())
@@ -699,7 +738,7 @@ fn search_directory(root: &Path, dir: &Path, matcher: &TextMatcher, matches: &mu
             continue;
         }
         if canonical.is_dir() {
-            if SKIPPED_DIRS.contains(&name.as_str()) {
+            if SKIPPED_DIRS.contains(&name.as_str()) || is_symlink(&entry) {
                 continue;
             }
             search_directory(root, &canonical, matcher, matches);
@@ -832,4 +871,63 @@ fn search_path(file_name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("quark-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_link_keeps_its_target() {
+        let root = scratch("delete-link");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
+        let mut workspace = Workspace::new();
+        workspace.set_root(&root).unwrap();
+        workspace.delete_path(&root.join("link")).unwrap();
+        assert!(!root.join("link").exists());
+        assert!(root.join("src/main.rs").is_file());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walks_survive_a_link_loop() {
+        let root = scratch("loop");
+        fs::write(root.join("page.txt"), "needle").unwrap();
+        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+        let mut workspace = Workspace::new();
+        workspace.set_root(&root).unwrap();
+        let found = workspace.search("needle", MatchOptions::default()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(workspace.list_files().unwrap(), vec!["page.txt".to_string()]);
+        assert!(!workspace.has_html().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn replace_anchors_match_the_preview() {
+        let root = scratch("anchors");
+        fs::write(root.join("a.txt"), "foo one\r\nfoo two\r\n").unwrap();
+        let mut workspace = Workspace::new();
+        workspace.set_root(&root).unwrap();
+        let options = MatchOptions { case_sensitive: true, whole_word: false, regex: true };
+        let preview = workspace.replace_preview("^foo", "bar", options).unwrap();
+        assert_eq!(preview.len(), 2);
+        let result = workspace.replace_apply("^foo", "bar", &[], options).unwrap();
+        assert_eq!(result.replacements, 2);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "bar one\r\nbar two\r\n");
+        let ending = workspace.replace_apply("two$", "2", &[], options).unwrap();
+        assert_eq!(ending.replacements, 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

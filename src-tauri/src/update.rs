@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -65,10 +66,29 @@ struct ReleaseAsset {
     name: String,
     browser_download_url: String,
     size: u64,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+const DOWNLOAD_PREFIX: &str = "https://github.com/avitldgotlocked/Quark/releases/download/";
+
+#[tauri::command]
+pub async fn update_check() -> Result<Option<UpdateOffer>, String> {
+    blocking(check_for_update).await
 }
 
 #[tauri::command]
-pub fn update_check() -> Result<Option<UpdateOffer>, String> {
+pub async fn update_install(app: AppHandle) -> Result<(), String> {
+    blocking(move || install_update(app)).await
+}
+
+pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|err| format!("background task failed: {err}"))?
+}
+
+fn check_for_update() -> Result<Option<UpdateOffer>, String> {
     let release = fetch_release()?;
     let latest = release.tag_name.trim().trim_start_matches('v').to_string();
     if !is_newer(&latest, CURRENT) {
@@ -87,8 +107,7 @@ pub fn update_check() -> Result<Option<UpdateOffer>, String> {
     }))
 }
 
-#[tauri::command]
-pub fn update_install(app: AppHandle) -> Result<(), String> {
+fn install_update(app: AppHandle) -> Result<(), String> {
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return Err("An update is already running.".to_string());
     }
@@ -138,8 +157,16 @@ fn fetch_release() -> Result<Release, String> {
 }
 
 fn download(app: &AppHandle, asset: &ReleaseAsset) -> Result<PathBuf, String> {
+    if !asset.browser_download_url.starts_with(DOWNLOAD_PREFIX) {
+        return Err("The update download is not from Quark's GitHub releases.".to_string());
+    }
+    let expected = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .map(str::to_ascii_lowercase);
     let name = sanitize_name(&asset.name);
-    let destination = std::env::temp_dir().join(&name);
+    let destination = private_dir()?.join(&name);
     let client = http_client()?;
     let mut response = client
         .get(&asset.browser_download_url)
@@ -150,6 +177,7 @@ fn download(app: &AppHandle, asset: &ReleaseAsset) -> Result<PathBuf, String> {
     }
     let total = response.content_length().unwrap_or(asset.size);
     let mut file = File::create(&destination).map_err(|err| err.to_string())?;
+    let mut hasher = Sha256::new();
     let mut received = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     emit(app, "download", 0, total, "Downloading");
@@ -159,12 +187,46 @@ fn download(app: &AppHandle, asset: &ReleaseAsset) -> Result<PathBuf, String> {
             break;
         }
         file.write_all(&buffer[..count]).map_err(|err| err.to_string())?;
+        hasher.update(&buffer[..count]);
         received += count as u64;
         emit(app, "download", received, total, "Downloading");
     }
     file.flush().map_err(|err| err.to_string())?;
+    if let Some(expected) = expected {
+        let actual: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        if actual != expected {
+            let _ = fs::remove_file(&destination);
+            return Err("The downloaded update does not match its checksum.".to_string());
+        }
+    }
     emit(app, "download", total.max(received), total.max(received), "Downloading");
     Ok(destination)
+}
+
+fn private_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    for attempt in 0..16u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let seed = format!("{}-{nanos}-{attempt}", std::process::id());
+        let tag: String = Sha256::digest(seed.as_bytes()).iter().take(12).map(|byte| format!("{byte:02x}")).collect();
+        let dir = base.join(format!("quark-update-{tag}"));
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&dir);
+        match created {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("Could not create a folder for the update.".to_string())
 }
 
 fn install_windows(app: &AppHandle, setup: &Path) -> Result<(), String> {
@@ -240,22 +302,22 @@ fn install_appimage(app: &AppHandle, download: &Path) -> Result<(), String> {
         .map(PathBuf::from)
         .filter(|path| path.is_file())
         .ok_or_else(|| "This is not running as an AppImage.".to_string())?;
-    let script = std::env::temp_dir().join(format!("quark-update-{}.sh", std::process::id()));
+    let script = private_dir()?.join("quark-update.sh");
     let body = format!(
         "#!/bin/sh\n\
          while kill -0 {pid} 2>/dev/null; do\n\
            sleep 0.2\n\
          done\n\
          sleep 0.3\n\
-         cp -f \"{download}\" \"{target}\" || exit 1\n\
-         chmod 755 \"{target}\"\n\
-         rm -f \"{download}\"\n\
-         rm -f \"{script}\"\n\
-         \"{target}\" >/dev/null 2>&1 &\n",
+         cp -f {download} {target} || exit 1\n\
+         chmod 755 {target}\n\
+         rm -f {download}\n\
+         rm -f {script}\n\
+         {target} >/dev/null 2>&1 &\n",
         pid = std::process::id(),
-        download = path_text(download),
-        target = path_text(&target),
-        script = path_text(&script),
+        download = shell_quote(download),
+        target = shell_quote(&target),
+        script = shell_quote(&script),
     );
     fs::write(&script, body).map_err(|err| err.to_string())?;
     #[cfg(unix)]
@@ -413,6 +475,10 @@ fn sanitize_name(name: &str) -> String {
     if name.is_empty() { "quark-update.bin".to_string() } else { name }
 }
 
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
 fn path_text(path: &Path) -> String {
     path.to_string_lossy().replace('"', "")
 }
@@ -438,6 +504,7 @@ fn emit(app: &AppHandle, stage: &str, received: u64, total: u64, message: &str) 
 }
 
 fn hidden(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(program);
     #[cfg(windows)]
     {
@@ -445,4 +512,16 @@ fn hidden(program: impl AsRef<std::ffi::OsStr>) -> Command {
         command.creation_flags(0x08000000);
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_quote_is_literal() {
+        assert_eq!(shell_quote(Path::new("/tmp/a b")), "'/tmp/a b'");
+        assert_eq!(shell_quote(Path::new("/tmp/$(x)`y`")), "'/tmp/$(x)`y`'");
+        assert_eq!(shell_quote(Path::new("/tmp/it's")), "'/tmp/it'\\''s'");
+    }
 }

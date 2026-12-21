@@ -51,57 +51,57 @@ const colorFields = [
 
 export const oneDarkTheme: ThemeColors = {
   id: "one-dark",
-  name: "One Dark",
+  name: "Quark Dark",
   dark: true,
-  background: "#282c34",
-  foreground: "#abb2bf",
-  muted: "#5c6370",
-  panel: "#21252b",
-  border: "#181a1f",
-  accent: "#61afef",
-  hover: "#2c313a",
-  text: "#ffffff",
-  error: "#e06c75",
-  dirty: "#e5c07b",
-  scrollbarTrack: "#21252b",
-  scrollbarThumb: "#4b5263",
-  editorBackground: "#282c34",
-  editorForeground: "#abb2bf",
-  selection: "#3e4451",
-  gutter: "#21252b",
+  background: "#1b1c23",
+  foreground: "#b8bbca",
+  muted: "#737790",
+  panel: "#141519",
+  border: "#262833",
+  accent: "#9a8cff",
+  hover: "#23252f",
+  text: "#eceef6",
+  error: "#f2777a",
+  dirty: "#e9b96e",
+  scrollbarTrack: "transparent",
+  scrollbarThumb: "#363948",
+  editorBackground: "#1b1c23",
+  editorForeground: "#c3c6d4",
+  selection: "#33345a",
+  gutter: "#1b1c23",
   terminal: {
-    background: "#282c34",
-    foreground: "#abb2bf",
-    cursor: "#528bff",
-    selection: "#3e4451",
+    background: "#1b1c23",
+    foreground: "#c3c6d4",
+    cursor: "#9a8cff",
+    selection: "#33345a",
   },
 };
 
 export const lightTheme: ThemeColors = {
   id: "light",
-  name: "Light",
+  name: "Quark Light",
   dark: false,
   background: "#ffffff",
-  foreground: "#383a42",
-  muted: "#6b6f76",
-  panel: "#f3f3f3",
-  border: "#d0d0d0",
-  accent: "#4078f2",
-  hover: "#e4e6eb",
-  text: "#1f2328",
-  error: "#e45649",
-  dirty: "#c18401",
-  scrollbarTrack: "#f3f3f3",
-  scrollbarThumb: "#c4c6cc",
-  editorBackground: "#fafafa",
-  editorForeground: "#383a42",
-  selection: "#d7e5ff",
-  gutter: "#f3f3f3",
+  foreground: "#3b3d4a",
+  muted: "#6e7182",
+  panel: "#f1f1f5",
+  border: "#e1e1e9",
+  accent: "#5a4fe0",
+  hover: "#e6e6ee",
+  text: "#14151b",
+  error: "#d23f4a",
+  dirty: "#b0700f",
+  scrollbarTrack: "transparent",
+  scrollbarThumb: "#cacbd6",
+  editorBackground: "#ffffff",
+  editorForeground: "#2b2d38",
+  selection: "#dcd9ff",
+  gutter: "#ffffff",
   terminal: {
-    background: "#fafafa",
-    foreground: "#383a42",
-    cursor: "#4078f2",
-    selection: "#d7e5ff",
+    background: "#ffffff",
+    foreground: "#2b2d38",
+    cursor: "#5a4fe0",
+    selection: "#dcd9ff",
   },
 };
 
@@ -176,6 +176,16 @@ export function themeVariables(theme: ThemeColors): Record<string, string> {
     "--dirty": theme.dirty,
     "--scrollbar-track": theme.scrollbarTrack,
     "--scrollbar-thumb": theme.scrollbarThumb,
+    "--editor-bg": theme.editorBackground,
+    "--selection": theme.selection,
+    "--git-modified": theme.dirty,
+    "--git-added": theme.dark ? "#8ccf8a" : "#2f8a3e",
+    "--git-untracked": theme.accent,
+    "--on-accent": theme.dark ? "#14121f" : "#ffffff",
+    "--shadow-pop": theme.dark
+      ? "0 1px 0 rgb(255 255 255 / 4%) inset, 0 12px 32px -6px rgb(0 0 0 / 55%), 0 2px 6px rgb(0 0 0 / 30%)"
+      : "0 12px 32px -8px rgb(20 20 40 / 18%), 0 2px 6px rgb(20 20 40 / 8%)",
+    "--scrim": theme.dark ? "rgb(6 6 10 / 55%)" : "rgb(30 30 50 / 22%)",
   };
 }
 
@@ -186,6 +196,7 @@ export function applyTheme(theme: ThemeColors) {
     root.style.setProperty(key, value);
   }
   root.style.colorScheme = theme.dark ? "dark" : "light";
+  root.dataset.theme = theme.dark ? "dark" : "light";
 }
 
 export function terminalColors(theme: ThemeColors) {

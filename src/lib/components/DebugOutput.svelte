@@ -18,7 +18,7 @@
   });
 </script>
 
-<div class="output" bind:this={scroller}>
+<div class="output" bind:this={scroller} data-selectable>
   {#if lines.length === 0}
     <p>Debug output from the program you start will show up here.</p>
   {:else}
